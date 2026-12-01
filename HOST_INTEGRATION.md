@@ -86,7 +86,14 @@ Derive the current account from a validated host session. Never trust caller-sup
 
 The host `HostPolicy` is responsible for invites, terms acceptance, signup eligibility, first-admin creation, and email-verification mode. Keep those decisions and account persistence in one transaction. The host also owns email templates, sender identity, canonical reset/verification links, delivery retries, abuse throttling, and suppression policy. The generic service avoids revealing whether an account exists for reset and resend requests, but the host must keep timing and delivery behavior from reintroducing an oracle.
 
-Use fixed OAuth callback URLs registered at the provider; never accept a callback destination supplied by the browser. Validate provider configuration, use HTTPS, keep secrets server-side, bind callbacks to one-use state and PKCE, and redact authorization codes, state values, tokens, and callback URLs from logs. Apple `form_post` requires a compatible cross-site cookie policy. Matching provider email alone must not link identities; this package's production service requires an explicit signed-in account-link action.
+Use fixed OAuth callback URLs registered at the provider; never accept a callback destination supplied by the browser. Validate provider configuration, use HTTPS, keep secrets server-side, and redact authorization codes, state values, tokens, and callback URLs from logs. OAuth begin and callback requests must carry the same host-issued opaque browser-cookie ID. Before calling the service or handler, host middleware attaches only its SHA-256 digest to the request context:
+
+```go
+ctx := auth.WithBrowserSessionBinding(request.Context(), auth.TokenDigest(browserCookie.Value))
+request = request.WithContext(ctx)
+```
+
+Create an anonymous browser cookie before OAuth begins when no cookie exists, preserve it through the provider redirect, and never pass the raw cookie ID to the auth library. The `OAuthStateStore` adapter must persist `PendingOAuthState.BrowserSessionBindingDigest`; older pending records without a digest are rejected, so users must restart those sign-ins. On Apple's cross-site `form_post`, the browser must send that same cookie and the host middleware must attach its digest; configure it with `SameSite=None; Secure` (and `HttpOnly`). Missing or mismatched bindings fail closed before provider code exchange. Matching provider email alone must not link identities; this package's production service requires an explicit signed-in account-link action.
 
 ## Legacy API
 

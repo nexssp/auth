@@ -10,13 +10,20 @@ type browserSessionBindingContextKey struct{}
 // WithBrowserSessionBinding attaches the SHA-256 digest of the current opaque
 // browser-cookie ID to a request context. Durable OAuth stores use it to bind
 // one-use state to the same browser session without storing the cookie value.
+// Hosts must attach the same digest on both OAuth begin and callback requests.
 func WithBrowserSessionBinding(ctx context.Context, sessionIDDigest string) context.Context {
+	if ctx == nil {
+		return nil
+	}
 	return context.WithValue(ctx, browserSessionBindingContextKey{}, sessionIDDigest)
 }
 
 // BrowserSessionBinding returns the opaque-cookie digest attached by the host
 // session middleware. Callers must never put the raw cookie value in context.
 func BrowserSessionBinding(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
 	digest, ok := ctx.Value(browserSessionBindingContextKey{}).(string)
 	return digest, ok && digest != ""
 }

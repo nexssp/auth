@@ -493,6 +493,14 @@ func (boundary *fakeBoundary) AuthorizeAuthRequest(_ context.Context, operation 
 	return boundary.err
 }
 
+func oauthTestContext() context.Context {
+	return WithBrowserSessionBinding(context.Background(), TokenDigest("oauth-test-browser-session"))
+}
+
+func oauthBrowserContext(sessionID string) context.Context {
+	return WithBrowserSessionBinding(context.Background(), TokenDigest(sessionID))
+}
+
 type serviceHarness struct {
 	service      *Service
 	accounts     *memoryAccounts
@@ -649,7 +657,7 @@ func TestOAuthLoginCreatesHostOwnedAccountAndConsumesStateOnce(t *testing.T) {
 	provider := &fakeProvider{identity: ProviderIdentity{Provider: "google", Subject: "google-sub", Email: "new@example.test", EmailVerified: true}}
 	h := newServiceHarness(t, VerificationDisabled, provider)
 	redirect := "https://nexss.example.test/auth/oauth/google/callback"
-	authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "google", redirect, false, RegistrationAttempt{}, "")
+	authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "google", redirect, false, RegistrationAttempt{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +666,7 @@ func TestOAuthLoginCreatesHostOwnedAccountAndConsumesStateOnce(t *testing.T) {
 	if state == "" {
 		t.Fatalf("authorization URL lacks state: %s", authorizationURL)
 	}
-	account, err := h.service.CompleteProviderLogin(context.Background(), "google", state, "code")
+	account, err := h.service.CompleteProviderLogin(oauthTestContext(), "google", state, "code")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,8 +677,17 @@ func TestOAuthLoginCreatesHostOwnedAccountAndConsumesStateOnce(t *testing.T) {
 	if len(h.policy.provisionCalls) != 1 {
 		t.Fatal("new provider account did not go through host provisioner")
 	}
-	if _, err := h.service.CompleteProviderLogin(context.Background(), "google", state, "code"); !errors.Is(err, ErrInvalidOAuthResponse) {
+	if _, err := h.service.CompleteProviderLogin(oauthTestContext(), "google", state, "code"); !errors.Is(err, ErrInvalidOAuthResponse) {
 		t.Fatalf("replayed state error=%v", err)
+	}
+}
+
+func TestOAuthBeginRequiresBrowserSessionBinding(t *testing.T) {
+	provider := &fakeProvider{identity: ProviderIdentity{Provider: "google", Subject: "google-sub", Email: "new@example.test", EmailVerified: true}}
+	h := newServiceHarness(t, VerificationDisabled, provider)
+	_, err := h.service.BeginProviderLogin(context.Background(), "google", "https://nexss.example.test/auth/oauth/google/callback", false, RegistrationAttempt{}, "")
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("begin without browser binding error=%v, want ErrInvalidInput", err)
 	}
 }
 
@@ -689,7 +706,7 @@ func TestFacebookUnverifiedEmailSignupFollowsHostVerificationMode(t *testing.T) 
 			provider := &fakeProvider{name: "facebook", identity: ProviderIdentity{Provider: "facebook", Subject: "meta-user-42", Email: "new@example.test"}}
 			h := newServiceHarness(t, test.mode, provider)
 			redirect := "https://nexss.example.test/auth/oauth/facebook/callback"
-			authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "facebook", redirect, false, RegistrationAttempt{}, "")
+			authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "facebook", redirect, false, RegistrationAttempt{}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -697,7 +714,7 @@ func TestFacebookUnverifiedEmailSignupFollowsHostVerificationMode(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := h.service.CompleteProviderCallback(context.Background(), "facebook", parsed.Query().Get("state"), "code")
+			result, err := h.service.CompleteProviderCallback(oauthTestContext(), "facebook", parsed.Query().Get("state"), "code")
 			if !errors.Is(err, test.wantErr) {
 				t.Fatalf("callback error=%v, want %v", err, test.wantErr)
 			}
@@ -727,12 +744,12 @@ func TestFacebookLinkedIdentityCanSignInWithoutEmailClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	redirect := "https://nexss.example.test/auth/oauth/facebook/callback"
-	authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "facebook", redirect, false, RegistrationAttempt{}, "")
+	authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "facebook", redirect, false, RegistrationAttempt{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, _ := url.Parse(authorizationURL)
-	result, err := h.service.CompleteProviderCallback(context.Background(), "facebook", parsed.Query().Get("state"), "code")
+	result, err := h.service.CompleteProviderCallback(oauthTestContext(), "facebook", parsed.Query().Get("state"), "code")
 	if err != nil || result.Account.ID != account.ID {
 		t.Fatalf("callback account=%+v err=%v", result.Account, err)
 	}
@@ -758,7 +775,7 @@ func TestAppleMissingEmailRequiresExistingProviderLink(t *testing.T) {
 				}
 			}
 			redirect := "https://nexss.example.test/auth/oauth/apple/callback"
-			authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "apple", redirect, false, RegistrationAttempt{}, "")
+			authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "apple", redirect, false, RegistrationAttempt{}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -766,7 +783,7 @@ func TestAppleMissingEmailRequiresExistingProviderLink(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := h.service.CompleteProviderCallback(context.Background(), "apple", parsed.Query().Get("state"), "code")
+			result, err := h.service.CompleteProviderCallback(oauthTestContext(), "apple", parsed.Query().Get("state"), "code")
 			if test.linked {
 				if err != nil || result.Account.ID != existing.ID {
 					t.Fatalf("callback account=%+v err=%v; expected existing linked account %q", result.Account, err, existing.ID)
@@ -788,12 +805,12 @@ func TestFacebookEmailConflictStillRequiresExplicitAuthenticatedLink(t *testing.
 	h := newServiceHarness(t, VerificationDisabled, provider)
 	existing := h.accounts.seedPassword(t, "existing@example.test", "existing", true)
 	redirect := "https://nexss.example.test/auth/oauth/facebook/callback"
-	authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "facebook", redirect, false, RegistrationAttempt{}, "")
+	authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "facebook", redirect, false, RegistrationAttempt{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, _ := url.Parse(authorizationURL)
-	if _, err := h.service.CompleteProviderCallback(context.Background(), "facebook", parsed.Query().Get("state"), "code"); !errors.Is(err, ErrAccountLinkRequired) {
+	if _, err := h.service.CompleteProviderCallback(oauthTestContext(), "facebook", parsed.Query().Get("state"), "code"); !errors.Is(err, ErrAccountLinkRequired) {
 		t.Fatalf("callback error=%v, want explicit link", err)
 	}
 	if _, err := h.accounts.FindByProviderIdentity(context.Background(), "facebook", "meta-conflict"); !errors.Is(err, ErrAccountNotFound) {
@@ -816,12 +833,12 @@ func TestOAuthEmailConflictNeverAutoLinksAndRequiresAuthenticatedLink(t *testing
 	h := newServiceHarness(t, VerificationDisabled, provider)
 	existing := h.accounts.seedPassword(t, "existing@example.test", "existing", true)
 	redirect := "https://nexss.example.test/auth/oauth/google/callback"
-	begin, err := h.service.BeginProviderLogin(context.Background(), "google", redirect, false, RegistrationAttempt{}, "")
+	begin, err := h.service.BeginProviderLogin(oauthTestContext(), "google", redirect, false, RegistrationAttempt{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	state, _ := url.Parse(begin)
-	if _, err := h.service.CompleteProviderLogin(context.Background(), "google", state.Query().Get("state"), "code"); !errors.Is(err, ErrAccountLinkRequired) {
+	if _, err := h.service.CompleteProviderLogin(oauthTestContext(), "google", state.Query().Get("state"), "code"); !errors.Is(err, ErrAccountLinkRequired) {
 		t.Fatalf("expected explicit link step, got %v", err)
 	}
 	if _, err := h.accounts.FindByProviderIdentity(context.Background(), "google", "google-conflict"); !errors.Is(err, ErrAccountNotFound) {
@@ -846,12 +863,12 @@ func TestOAuthLinkingRequiresMatchingVerifiedEmail(t *testing.T) {
 	if err := h.service.StartBrowserSession(context.Background(), account); err != nil {
 		t.Fatal(err)
 	}
-	begin, err := h.service.BeginProviderLogin(context.Background(), "google", "https://nexss.example.test/auth/oauth/google/callback", true, RegistrationAttempt{}, "")
+	begin, err := h.service.BeginProviderLogin(oauthTestContext(), "google", "https://nexss.example.test/auth/oauth/google/callback", true, RegistrationAttempt{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, _ := url.Parse(begin)
-	if _, err := h.service.CompleteProviderLogin(context.Background(), "google", parsed.Query().Get("state"), "code"); !errors.Is(err, ErrOAuthEmailMismatch) {
+	if _, err := h.service.CompleteProviderLogin(oauthTestContext(), "google", parsed.Query().Get("state"), "code"); !errors.Is(err, ErrOAuthEmailMismatch) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -1185,7 +1202,7 @@ func TestOAuthProviderRegistrationCarriesInviteAndTermsToHostOnly(t *testing.T) 
 	h := newServiceHarness(t, VerificationDisabled, provider)
 	redirect := "https://nexss.example.test/auth/oauth/google/callback"
 	attempt := RegistrationAttempt{Email: "spoof@example.test", Username: "spoof", InviteCode: "secret-one-time-invite", TermsAccepted: true}
-	authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "google", redirect, false, attempt, "")
+	authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "google", redirect, false, attempt, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1198,10 +1215,10 @@ func TestOAuthProviderRegistrationCarriesInviteAndTermsToHostOnly(t *testing.T) 
 	}
 	state := parsed.Query().Get("state")
 	pending, ok := h.oauthStates.items[TokenDigest(state)]
-	if !ok || pending.Registration.InviteCode != attempt.InviteCode || !pending.Registration.TermsAccepted || pending.Registration.Email != "" || pending.Registration.Username != "" {
+	if !ok || pending.Registration.InviteCode != attempt.InviteCode || !pending.Registration.TermsAccepted || pending.Registration.Email != "" || pending.Registration.Username != "" || pending.BrowserSessionBindingDigest != TokenDigest("oauth-test-browser-session") {
 		t.Fatalf("pending host context=%+v present=%v", pending.Registration, ok)
 	}
-	if _, err := h.service.CompleteProviderLogin(context.Background(), "google", state, "code"); err != nil {
+	if _, err := h.service.CompleteProviderLogin(oauthTestContext(), "google", state, "code"); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.policy.provisionAttempts) != 1 {
@@ -1217,7 +1234,7 @@ func TestHTTPProviderCallbackReturnsToHostAndPreservesRegistrationContext(t *tes
 	provider := &fakeProvider{identity: ProviderIdentity{Provider: "google", Subject: "browser-sub", Email: "browser@example.test", EmailVerified: true}}
 	h := newServiceHarness(t, VerificationDisabled, provider)
 	registration := RegistrationAttempt{InviteCode: "browser-invite", TermsAccepted: true}
-	authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "google", "https://nexss.example.test/auth/oauth/google/callback", false, registration, "")
+	authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "google", "https://nexss.example.test/auth/oauth/google/callback", false, registration, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1233,7 +1250,7 @@ func TestHTTPProviderCallbackReturnsToHostAndPreservesRegistrationContext(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/auth/oauth/google/callback?state="+url.QueryEscape(parsed.Query().Get("state"))+"&code=provider-code", http.NoBody)
+	request := httptest.NewRequestWithContext(oauthTestContext(), http.MethodGet, "/auth/oauth/google/callback?state="+url.QueryEscape(parsed.Query().Get("state"))+"&code=provider-code", http.NoBody)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/editor?login=google" {
@@ -1244,6 +1261,73 @@ func TestHTTPProviderCallbackReturnsToHostAndPreservesRegistrationContext(t *tes
 	}
 	if !validHostCallbackRedirect("/login?error=oauth") || !validHostCallbackRedirect("https://editor.example.test/") || validHostCallbackRedirect("//evil.example.test/") || validHostCallbackRedirect("http://evil.example.test/") || validHostCallbackRedirect("javascript:alert(1)") {
 		t.Fatal("host callback redirect validation did not reject unsafe destinations")
+	}
+}
+
+func TestHTTPProviderCallbackRejectsDifferentBrowserAndConsumesStateOnce(t *testing.T) {
+	provider := &fakeProvider{identity: ProviderIdentity{Provider: "google", Subject: "browser-sub", Email: "browser@example.test", EmailVerified: true}}
+	h := newServiceHarness(t, VerificationDisabled, provider)
+	initiatingContext := oauthBrowserContext("initiating-browser")
+	authorizationURL, err := h.service.BeginProviderLogin(initiatingContext, "google", "https://nexss.example.test/auth/oauth/google/callback", false, RegistrationAttempt{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(authorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewHTTPHandler(HTTPConfig{Service: h.service, Boundary: &fakeBoundary{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback := "/auth/oauth/google/callback?state=" + url.QueryEscape(parsed.Query().Get("state")) + "&code=provider-code"
+	request := httptest.NewRequestWithContext(oauthBrowserContext("other-browser"), http.MethodGet, callback, http.NoBody)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || provider.calls != 0 || len(h.policy.provisionCalls) != 0 {
+		t.Fatalf("mismatched browser status=%d provider calls=%d provisions=%d body=%s", response.Code, provider.calls, len(h.policy.provisionCalls), response.Body.String())
+	}
+	request = httptest.NewRequestWithContext(initiatingContext, http.MethodGet, callback, http.NoBody)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || provider.calls != 0 {
+		t.Fatalf("replayed mismatched state status=%d provider calls=%d body=%s", response.Code, provider.calls, response.Body.String())
+	}
+}
+
+func TestHTTPAppleFormPostUsesBoundBrowserCookie(t *testing.T) {
+	const cookieID = "opaque-apple-browser-cookie"
+	provider := &fakeProvider{name: "apple", method: http.MethodPost, identity: ProviderIdentity{Provider: "apple", Subject: "apple-sub", Email: "apple@example.test", EmailVerified: true}}
+	h := newServiceHarness(t, VerificationDisabled, provider)
+	authorizationURL, err := h.service.BeginProviderLogin(oauthBrowserContext(cookieID), "apple", "https://nexss.example.test/auth/oauth/apple/callback", false, RegistrationAttempt{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(authorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewHTTPHandler(HTTPConfig{Service: h.service, Boundary: &fakeBoundary{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"state": {parsed.Query().Get("state")}, "code": {"provider-code"}}
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/oauth/apple/callback", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(&http.Cookie{Name: "browser_session", Value: cookieID, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteNoneMode}) //nolint:gosec // Apple form_post requires the host cookie to be cross-site with Secure enabled.
+	response := httptest.NewRecorder()
+	hostCookieBinding := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, cookieErr := r.Cookie("browser_session")
+		if cookieErr != nil {
+			http.Error(w, "host did not receive browser cookie", http.StatusBadRequest)
+			return
+		}
+		ctx := WithBrowserSessionBinding(r.Context(), TokenDigest(cookie.Value))
+		handler.ServeHTTP(w, r.WithContext(ctx))
+	})
+	hostCookieBinding.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || provider.calls != 1 {
+		t.Fatalf("Apple form_post status=%d provider calls=%d body=%s", response.Code, provider.calls, response.Body.String())
 	}
 }
 
@@ -1264,7 +1348,7 @@ func TestOAuthDesktopProviderCallbackRedirectsLoopbackAndIssuesSeparateBearer(t 
 		t.Fatal(err)
 	}
 	registration := RegistrationAttempt{InviteCode: "desktop-invite", TermsAccepted: true}
-	authorizationURL, err := h.service.BeginProviderLogin(context.Background(), "google", "https://nexss.example.test/auth/oauth/google/callback", false, registration, desktopState)
+	authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "google", "https://nexss.example.test/auth/oauth/google/callback", false, registration, desktopState)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1276,7 +1360,7 @@ func TestOAuthDesktopProviderCallbackRedirectsLoopbackAndIssuesSeparateBearer(t 
 		t.Fatal(err)
 	}
 	callback := "/auth/oauth/google/callback?state=" + url.QueryEscape(parsed.Query().Get("state")) + "&code=provider-code"
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, callback, http.NoBody)
+	request := httptest.NewRequestWithContext(oauthTestContext(), http.MethodGet, callback, http.NoBody)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusSeeOther {

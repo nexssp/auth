@@ -125,25 +125,28 @@ type EmailSender interface {
 	SendAuthEmail(ctx context.Context, message AuthEmail) error
 }
 
-// OAuthStateStore persists a digest-keyed, short-lived login attempt. Consume
-// must atomically remove one unexpired record before returning it.
+// OAuthStateStore persists a digest-keyed, short-lived login attempt, including
+// its browser-session binding digest. Consume must atomically remove one
+// unexpired record before returning it.
 type OAuthStateStore interface {
 	SaveOAuthState(ctx context.Context, stateDigest string, state PendingOAuthState) error
 	ConsumeOAuthState(ctx context.Context, stateDigest string, now time.Time) (PendingOAuthState, bool, error)
 }
 
-// PendingOAuthState stores PKCE/nonce secrets server-side; never send these
-// values back to the browser except the derived authorization URL.
+// PendingOAuthState stores PKCE/nonce secrets and the initiating browser-cookie
+// digest server-side; never send them back to the browser except the derived
+// authorization URL.
 type PendingOAuthState struct {
-	Provider     string
-	Nonce        string
-	Verifier     string
-	RedirectURL  string
-	LinkSubject  string
-	Registration RegistrationAttempt
-	DesktopState string
-	StartedAt    time.Time
-	ExpiresAt    time.Time
+	Provider                    string
+	Nonce                       string
+	Verifier                    string
+	RedirectURL                 string
+	LinkSubject                 string
+	Registration                RegistrationAttempt
+	DesktopState                string
+	BrowserSessionBindingDigest string
+	StartedAt                   time.Time
+	ExpiresAt                   time.Time
 }
 
 // PendingOAuthLinkStore is normally bound to the browser session. A pending
@@ -513,7 +516,9 @@ type ProviderCallbackResult struct {
 }
 
 // BeginProviderLogin generates state, nonce, and PKCE values, then stores all
-// sensitive callback state server-side. linkCurrentAccount is only for an
+// sensitive callback state server-side. The context must include a digest of the
+// initiating opaque browser-session cookie via WithBrowserSessionBinding; the
+// same browser must supply it on callback. linkCurrentAccount is only for an
 // already-authenticated browser session; otherwise an email conflict becomes a
 // pending link requiring password login and an explicit follow-up action. The
 // registration attempt carries app-owned invite/terms input only. A desktop
@@ -522,6 +527,10 @@ func (s *Service) BeginProviderLogin(ctx context.Context, providerName, redirect
 	provider, ok := s.config.OAuthProviders[providerName]
 	if !ok || s.config.OAuthStates == nil {
 		return "", ErrOAuthUnavailable
+	}
+	browserBindingDigest, ok := BrowserSessionBinding(ctx)
+	if !ok {
+		return "", ErrInvalidInput
 	}
 	registration.Email = ""
 	registration.Username = ""
@@ -563,7 +572,11 @@ func (s *Service) BeginProviderLogin(ctx context.Context, providerName, redirect
 	}
 	started := s.config.Now()
 	expires := started.Add(OAuthStateTTL)
-	pending := PendingOAuthState{Provider: providerName, Nonce: nonce, Verifier: verifier, RedirectURL: redirectURL, LinkSubject: linkSubject, Registration: registration, DesktopState: desktopState, StartedAt: started, ExpiresAt: expires}
+	pending := PendingOAuthState{
+		Provider: providerName, Nonce: nonce, Verifier: verifier, RedirectURL: redirectURL,
+		LinkSubject: linkSubject, Registration: registration, DesktopState: desktopState,
+		BrowserSessionBindingDigest: browserBindingDigest, StartedAt: started, ExpiresAt: expires,
+	}
 	saveErr := s.config.OAuthStates.SaveOAuthState(ctx, TokenDigest(state), pending)
 	if saveErr != nil {
 		return "", fmt.Errorf("auth: save OAuth state: %w", saveErr)
@@ -595,6 +608,7 @@ func (s *Service) CompleteProviderCallback(ctx context.Context, providerName, st
 	if state == "" || len(state) > 128 || code == "" || len(code) > 4096 {
 		return ProviderCallbackResult{}, ErrInvalidOAuthResponse
 	}
+	browserBindingDigest, hasBrowserBinding := BrowserSessionBinding(ctx)
 	pending, found, err := s.config.OAuthStates.ConsumeOAuthState(ctx, TokenDigest(state), s.config.Now())
 	if err != nil {
 		return ProviderCallbackResult{}, fmt.Errorf("auth: consume OAuth state: %w", err)
@@ -604,7 +618,8 @@ func (s *Service) CompleteProviderCallback(ctx context.Context, providerName, st
 	if started.IsZero() {
 		started = pending.ExpiresAt.Add(-OAuthStateTTL)
 	}
-	if !found || pending.Provider != providerName || started.Unix() > now.Unix() || now.Unix()-started.Unix() > int64(OAuthStateTTL/time.Second) {
+	browserBindingMatches := hasBrowserBinding && pending.BrowserSessionBindingDigest != "" && constantTimeEqual(pending.BrowserSessionBindingDigest, browserBindingDigest)
+	if !found || pending.Provider != providerName || !browserBindingMatches || started.Unix() > now.Unix() || now.Unix()-started.Unix() > int64(OAuthStateTTL/time.Second) {
 		return ProviderCallbackResult{}, ErrInvalidOAuthResponse
 	}
 	result := ProviderCallbackResult{Registration: pending.Registration, DesktopState: pending.DesktopState}
