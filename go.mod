@@ -9,7 +9,7 @@ require (
 	github.com/nexssp/flow v0.114.0
 	github.com/nexssp/kernel v1.0.0
 	github.com/nexssp/testkit v0.12.0
-	github.com/nexssp/transport v0.24.0
+	github.com/nexssp/transport v0.25.0
 	github.com/redis/go-redis/v9 v9.24.1
 	golang.org/x/crypto v0.59.0
 	golang.org/x/oauth2 v0.38.0
