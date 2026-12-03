@@ -56,15 +56,18 @@ func Bundle(_ map[string]string) compiler.Bundle {
 			"auth.email_resend", "Request an email-verification message without revealing account state", newEmailResendAction,
 		),
 	}
+	actions = append(actions, apiKeyActions()...)
 	return withAuthRoutesModule(compiler.Bundle{
-		ID:        BundleID,
-		Libraries: []action.Library{{Name: LibraryName, Actions: actions}},
-		Fixtures:  fixtures,
+		ID:         BundleID,
+		Libraries:  []action.Library{{Name: LibraryName, Actions: actions}},
+		Fixtures:   fixtures,
+		ArgSchemas: apiKeyArgSchemas(),
 	})
 }
 
-// NewBundle preserves the session-only bundle for hosts that have not configured
-// Flow-action request authorization. Credential-bearing actions are not mounted.
+// NewBundle omits guarded auth lifecycle actions for hosts that have not
+// configured Flow-action request authorization. Policy-neutral API-key helpers
+// remain available.
 func NewBundle(service *auth.Service) compiler.Bundle {
 	return newBundle(service, nil)
 }
@@ -80,6 +83,7 @@ func NewBundleWithBoundary(service *auth.Service, boundary ActionBoundary) (comp
 
 func newBundle(service *auth.Service, boundary ActionBoundary) compiler.Bundle {
 	actions := []action.AnyAction{auth.NewCurrentSessionAction(service)}
+	actions = append(actions, apiKeyActions()...)
 	if boundary != nil {
 		actions = append(actions,
 			newRegisterAction(service, boundary),
@@ -92,9 +96,19 @@ func newBundle(service *auth.Service, boundary ActionBoundary) compiler.Bundle {
 		)
 	}
 	return compiler.Bundle{
-		ID:        BundleID,
-		Libraries: []action.Library{{Name: LibraryName, Actions: actions}},
-		Fixtures:  fixtures,
+		ID:         BundleID,
+		Libraries:  []action.Library{{Name: LibraryName, Actions: actions}},
+		Fixtures:   fixtures,
+		ArgSchemas: apiKeyArgSchemas(),
+	}
+}
+
+func apiKeyArgSchemas() map[string][]compiler.ArgFieldSpec {
+	return map[string][]compiler.ArgFieldSpec{
+		"auth.api_key_parse":                {{Name: "value", Kind: compiler.ArgSecret}},
+		"auth.api_key_authorization_digest": {{Name: "authorization", Kind: compiler.ArgSecret}},
+		"auth.api_key_authorization_verify": {{Name: "authorization", Kind: compiler.ArgSecret}},
+		"auth.api_key_reveal_once":          {{Name: "value", Kind: compiler.ArgSecret}},
 	}
 }
 
