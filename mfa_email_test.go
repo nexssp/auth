@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -13,10 +14,21 @@ func TestEmailMFACodeCanBeConsumedOnlyOnce(t *testing.T) {
 	store := NewMemoryStore()
 	user := &User{ID: "account-1", Email: "mfa@example.test"}
 	const code = "123456"
-	if err := store.CreateVerificationToken(context.Background(), user.ID, user.ID+":"+code, time.Now().Add(time.Minute)); err != nil {
+	pepper := []byte("0123456789abcdef0123456789abcdef")
+	dbToken, err := emailMFAVerifierToken(pepper, user.ID, code)
+	if err != nil {
 		t.Fatal(err)
 	}
-	provider := NewEmailMFAProvider(store, nil)
+	if dbToken == user.ID+":"+code {
+		t.Fatal("low-entropy MFA code is still represented as a directly guessable token")
+	}
+	if err := store.CreateVerificationToken(context.Background(), user.ID, dbToken, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	provider, err := NewEmailMFAProviderWithPepper(store, nil, pepper)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	const attempts = 24
 	start := make(chan struct{})
@@ -47,11 +59,25 @@ func TestEmailMFAFailsClosedWithoutAtomicStoreCapability(t *testing.T) {
 	store := NewMemoryStore()
 	user := &User{ID: "account-2", Email: "mfa@example.test"}
 	const code = "654321"
-	if err := store.CreateVerificationToken(context.Background(), user.ID, user.ID+":"+code, time.Now().Add(time.Minute)); err != nil {
+	pepper := []byte("fedcba9876543210fedcba9876543210")
+	dbToken, err := emailMFAVerifierToken(pepper, user.ID, code)
+	if err != nil {
 		t.Fatal(err)
 	}
-	provider := NewEmailMFAProvider(storeWithoutAtomicVerificationConsume{Store: store}, nil)
+	if err := store.CreateVerificationToken(context.Background(), user.ID, dbToken, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	provider, err := NewEmailMFAProviderWithPepper(storeWithoutAtomicVerificationConsume{Store: store}, nil, pepper)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := provider.Verify(context.Background(), user, code); err == nil {
 		t.Fatal("email MFA accepted a code without atomic consumption support")
+	}
+}
+
+func TestEmailMFAPepperMustBeAtLeast32Bytes(t *testing.T) {
+	if _, err := NewEmailMFAProviderWithPepper(NewMemoryStore(), nil, []byte("too-short")); !errors.Is(err, ErrInvalidMFAPepper) {
+		t.Fatalf("short pepper error = %v, want ErrInvalidMFAPepper", err)
 	}
 }

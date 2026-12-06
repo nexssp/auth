@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -47,6 +46,13 @@ func New(cfg Config) (*Plugin, error) {
 		return nil, errors.New("auth: legacy Plugin is available only in development/test environments; use NewService for production")
 	}
 	cfg.applyDefaults()
+	if len(cfg.MFAProviders) > 0 {
+		pepper, err := resolveEmailMFAPepper(cfg.MFAPepper)
+		if err != nil {
+			return nil, fmt.Errorf("auth: invalid email MFA pepper: %w", err)
+		}
+		cfg.MFAPepper = pepper
+	}
 
 	isDev := isLegacyDevelopmentEnvironment(cfg.Env)
 
@@ -249,7 +255,7 @@ func (p *Plugin) buildRegister() action.AnyAction {
 			return nil, xerr.Conflict("email already registered")
 		}
 
-		hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+		hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), maxAcceptedBcryptCost)
 		if err != nil {
 			return nil, xerr.Internal("failed to hash password", err)
 		}
@@ -335,16 +341,11 @@ func (p *Plugin) buildLogin() action.AnyAction {
 }
 
 func validLegacyLoginPassword(user *User, password string) bool {
-	hash := []byte("$2a$10$7EqJtq98hPqEX7fNZaFWoOh231v4fFkC6.2qg07aE3wS8jXkXW.K2")
-	if user != nil {
-		hash = user.Password
+	if user == nil {
+		burnPasswordVerification(password)
+		return false
 	}
-	compareErr := bcrypt.CompareHashAndPassword(hash, []byte(password))
-	valid := 0
-	if compareErr == nil && user != nil {
-		valid = 1
-	}
-	return subtle.ConstantTimeByteEq(byte(valid), 0) != 1
+	return VerifyPassword(password, string(user.Password)) == nil
 }
 
 func (p *Plugin) requiresSecondFactor(trustedDeviceToken, userID string) bool {
@@ -378,7 +379,10 @@ func (p *Plugin) sendMFAChallenge(ctx context.Context, user *User) (authRes, err
 		return authRes{}, xerr.Internal("Błąd generowania kodu 2FA", err)
 	}
 	code := fmt.Sprintf("%06d", n.Int64())
-	dbToken := user.ID + ":" + code
+	dbToken, err := emailMFAVerifierToken(p.cfg.MFAPepper, user.ID, code)
+	if err != nil {
+		return authRes{}, xerr.Unavailable("Email MFA secret is not configured", err)
+	}
 	expiresAt := time.Now().Add(5 * time.Minute)
 	if storeErr := p.cfg.Store.CreateVerificationToken(ctx, user.ID, dbToken, expiresAt); storeErr != nil {
 		return authRes{}, xerr.Database("Błąd generowania sesji", storeErr)
@@ -409,6 +413,7 @@ func (p *Plugin) sendMFAChallenge(ctx context.Context, user *User) (authRes, err
 	tokens, err := GenerateTokensWithClaims(jwt.MapClaims{
 		"sub":  user.ID,
 		"type": tokenTypeMFAPreAuth,
+		"pwdv": emailMFAPasswordFingerprint(user.Password),
 		"exp":  time.Now().Add(5 * time.Minute).Unix(),
 	})
 	if err != nil {
@@ -437,7 +442,10 @@ func (p *Plugin) buildLogin2FA() action.AnyAction {
 
 		safeCtx := context.WithoutCancel(ctx)
 
-		dbToken := userID + ":" + req.Code
+		dbToken, err := emailMFAVerifierToken(p.cfg.MFAPepper, userID, req.Code)
+		if err != nil {
+			return authRes{}, xerr.Unavailable("Email MFA secret is not configured", err)
+		}
 		consumeErr := consumeVerificationToken(safeCtx, p.cfg.Store, userID, dbToken)
 		if consumeErr != nil {
 			if errors.Is(consumeErr, errAtomicVerificationTokenConsumptionUnavailable) {
@@ -452,6 +460,10 @@ func (p *Plugin) buildLogin2FA() action.AnyAction {
 		user, err := p.cfg.Store.GetUserByID(safeCtx, userID)
 		if err != nil || user == nil {
 			return authRes{}, xerr.Internal("Nie znaleziono użytkownika.", err)
+		}
+		passwordFingerprint, ok := claims["pwdv"].(string)
+		if !ok || passwordFingerprint == "" || passwordFingerprint != emailMFAPasswordFingerprint(user.Password) {
+			return authRes{}, xerr.Unauthorized("Sesja 2FA została unieważniona. Zaloguj się ponownie.")
 		}
 
 		res, err := p.issueTokens(safeCtx, user, "")
@@ -477,7 +489,25 @@ func (p *Plugin) buildLogin2FA() action.AnyAction {
 		Description("Weryfikuje krok 2FA i loguje użytkownika.").
 		Tag("auth").
 		RateLimitDistributed(lim, xctx.ClientIPFrom).
+		Use(fail2ban.Fail2Ban[login2FAReq, authRes](p.bruteProtector, login2FAFailureKey)).
+		ConcurrencyLimit(p.cfg.LoginConcurrency).Timeout(p.cfg.LoginTimeout).
 		Route(thttp.POST("/auth/login/2fa")).Build()
+}
+
+func login2FAFailureKey(ctx context.Context, req login2FAReq) string {
+	tok, err := verifyTypedAccessToken(req.SessionToken, tokenTypeMFAPreAuth)
+	if err != nil || tok == nil {
+		return xctx.ClientIPFrom(ctx)
+	}
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		return xctx.ClientIPFrom(ctx)
+	}
+	userID, _ := claims["sub"].(string)
+	if userID == "" {
+		return xctx.ClientIPFrom(ctx)
+	}
+	return "mfa:" + userID
 }
 
 func (p *Plugin) buildRefresh() action.AnyAction {
@@ -503,22 +533,34 @@ func (p *Plugin) buildRefresh() action.AnyAction {
 
 		safeCtx := context.WithoutCancel(ctx)
 
-		userID, err := p.cfg.Store.ValidateRefreshToken(safeCtx, tokenID)
-		if err != nil {
+		rotator, ok := p.cfg.Store.(RefreshTokenRotator)
+		if !ok {
+			return Token{}, xerr.Unavailable("refresh-token storage does not support atomic rotation")
+		}
+		newTokenID := uuid.NewString()
+		userID, err := rotator.RotateRefreshToken(safeCtx, tokenID, newTokenID, time.Now().Add(p.cfg.RefreshTTL))
+		if errors.Is(err, ErrInvalidRefreshToken) {
 			return Token{}, xerr.Unauthorized("refresh token expired or revoked")
 		}
-
-		if revokeErr := p.cfg.Store.RevokeRefreshToken(safeCtx, tokenID); revokeErr != nil {
-			return Token{}, xerr.Database("failed to revoke refresh token", revokeErr)
+		if err != nil {
+			return Token{}, xerr.Database("failed to rotate refresh token", err)
 		}
 
 		user, err := p.cfg.Store.GetUserByID(safeCtx, userID)
 		if err != nil || user == nil {
+			if revokeErr := p.cfg.Store.RevokeRefreshToken(safeCtx, newTokenID); revokeErr != nil {
+				return Token{}, xerr.Database("failed to revoke refresh token for missing user", revokeErr)
+			}
 			return Token{}, xerr.Unauthorized("user no longer exists")
 		}
 
 		tenantID, _ := claims["ten"].(string)
-		res, err := p.issueTokens(safeCtx, user, tenantID)
+		res, err := p.issueTokensWithRefreshID(safeCtx, user, tenantID, newTokenID, false)
+		if err != nil {
+			if revokeErr := p.cfg.Store.RevokeRefreshToken(safeCtx, newTokenID); revokeErr != nil {
+				slog.ErrorContext(safeCtx, "failed to revoke refresh token after issuance failure", "error", revokeErr)
+			}
+		}
 		return res.Token, err
 	}).SuccessStatus(http.StatusOK).Description("Rotates JWT tokens").Tag("auth").Route(thttp.POST("/auth/refresh")).Build()
 }
@@ -592,41 +634,36 @@ func (p *Plugin) buildForgotPassword() action.AnyAction {
 }
 
 func (p *Plugin) buildResetPassword() action.AnyAction {
+	lim := p.createRateLimiter()
 	return action.New("auth.reset-password", func(ctx context.Context, req resetReq) (*action.MessageRes, error) {
 		safeCtx := context.WithoutCancel(ctx)
-
-		userID, err := p.cfg.Store.GetResetToken(safeCtx, req.Token)
-		if err != nil {
-			return nil, xerr.BadRequest("invalid or expired token")
+		consumer, ok := p.cfg.Store.(PasswordResetTokenConsumer)
+		if !ok {
+			return nil, xerr.Unavailable("password-reset storage does not support atomic consumption")
 		}
-
-		user, err := p.cfg.Store.GetUserByID(safeCtx, userID)
-		if err != nil {
-			return nil, xerr.Database("failed to load user", err)
-		}
-		if user == nil {
-			return nil, xerr.NotFound("user not found")
-		}
-
-		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-		if err != nil {
-			return nil, xerr.Internal("failed to hash password", err)
-		}
-		user.Password = hash
-		user.UpdatedAt = time.Now()
-		if err := p.cfg.Store.UpdateUser(safeCtx, user); err != nil {
-			return nil, xerr.Database("failed to update password", err)
-		}
-
-		if err := p.cfg.Store.DeleteResetToken(safeCtx, req.Token); err != nil {
-			return nil, xerr.Database("failed to consume password reset token", err)
-		}
-		if err := p.cfg.Store.RevokeAllUserTokens(safeCtx, userID); err != nil {
-			return nil, xerr.Database("failed to revoke active tokens", err)
+		var hashErr error
+		if err := consumer.ResetPasswordWithToken(safeCtx, req.Token, func() ([]byte, error) {
+			hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), maxAcceptedBcryptCost)
+			hashErr = err
+			return hash, err
+		}, time.Now()); err != nil {
+			if hashErr != nil {
+				return nil, xerr.Internal("failed to hash password", hashErr)
+			}
+			if errors.Is(err, ErrInvalidResetToken) {
+				return nil, xerr.BadRequest("invalid or expired token")
+			}
+			if errors.Is(err, ErrAccountNotFound) {
+				return nil, xerr.NotFound("user not found")
+			}
+			return nil, xerr.Database("failed to reset password atomically", err)
 		}
 
 		return &action.MessageRes{Message: "password updated"}, nil
-	}).SuccessStatus(http.StatusOK).Route(thttp.POST("/auth/reset-password")).Build()
+	}).SuccessStatus(http.StatusOK).
+		RateLimitDistributed(lim, xctx.ClientIPFrom).
+		ConcurrencyLimit(p.cfg.LoginConcurrency).Timeout(p.cfg.LoginTimeout).
+		Route(thttp.POST("/auth/reset-password")).Build()
 }
 
 func (p *Plugin) buildConfirmEmail() action.AnyAction {
@@ -637,31 +674,21 @@ func (p *Plugin) buildConfirmEmail() action.AnyAction {
 			return authRes{}, xerr.BadRequest("token is required")
 		}
 
-		userID, err := p.cfg.Store.GetVerificationToken(safeCtx, req.Token)
+		consumer, ok := p.cfg.Store.(EmailVerificationTokenConsumer)
+		if !ok {
+			return authRes{}, xerr.Unavailable("email-verification storage does not support atomic consumption")
+		}
+		user, err := consumer.ConfirmEmailWithToken(safeCtx, req.Token, time.Now())
 		if err != nil {
-			return authRes{}, xerr.BadRequest("invalid or expired token")
-		}
-
-		user, err := p.cfg.Store.GetUserByID(safeCtx, userID)
-		if err != nil || user == nil {
-			return authRes{}, xerr.NotFound("user not found")
-		}
-
-		if !user.Verified {
-			user.Verified = true
-			user.UpdatedAt = time.Now()
-			if updateErr := p.cfg.Store.UpdateUser(safeCtx, user); updateErr != nil {
-				return authRes{}, xerr.Internal("failed to update user", updateErr)
+			if errors.Is(err, ErrInvalidVerificationToken) {
+				return authRes{}, xerr.BadRequest("invalid or expired token")
 			}
-			slog.InfoContext(safeCtx, "user_verified", "user_id", user.ID)
+			if errors.Is(err, ErrAccountNotFound) {
+				return authRes{}, xerr.NotFound("user not found")
+			}
+			return authRes{}, xerr.Database("failed to confirm email atomically", err)
 		}
-
-		if cleanupErr := p.cfg.Store.DeleteVerificationToken(safeCtx, req.Token); cleanupErr != nil {
-			slog.ErrorContext(safeCtx, "email verification token cleanup failed")
-		}
-		if revokeErr := p.cfg.Store.RevokeAllUserTokens(safeCtx, user.ID); revokeErr != nil {
-			slog.ErrorContext(safeCtx, "user token revocation failed")
-		}
+		slog.InfoContext(safeCtx, "user_verified", "user_id", user.ID)
 
 		res, err := p.issueTokens(safeCtx, user, "")
 		if err != nil {
@@ -674,6 +701,10 @@ func (p *Plugin) buildConfirmEmail() action.AnyAction {
 }
 
 func (p *Plugin) issueTokens(ctx context.Context, user *User, requestedTenantID string) (authRes, error) {
+	return p.issueTokensWithRefreshID(ctx, user, requestedTenantID, "", true)
+}
+
+func (p *Plugin) issueTokensWithRefreshID(ctx context.Context, user *User, requestedTenantID, refreshTokenID string, persistRefresh bool) (authRes, error) {
 	roles, err := p.cfg.Store.GetUserRoles(ctx, user.ID)
 	if err != nil {
 		return authRes{}, xerr.Database("failed to load user roles", err)
@@ -707,12 +738,16 @@ func (p *Plugin) issueTokens(ctx context.Context, user *User, requestedTenantID 
 		perms = append(perms, rolePermissions...)
 	}
 
-	refreshTokenID := uuid.NewString()
+	if refreshTokenID == "" {
+		refreshTokenID = uuid.NewString()
+	}
 	expAccess := time.Now().Add(p.cfg.AccessTTL)
 	expRefresh := time.Now().Add(p.cfg.RefreshTTL)
 
-	if createErr := p.cfg.Store.CreateRefreshToken(ctx, user.ID, refreshTokenID, expRefresh); createErr != nil {
-		return authRes{}, xerr.Database("failed to store refresh token", createErr)
+	if persistRefresh {
+		if createErr := p.cfg.Store.CreateRefreshToken(ctx, user.ID, refreshTokenID, expRefresh); createErr != nil {
+			return authRes{}, xerr.Database("failed to store refresh token", createErr)
+		}
 	}
 
 	claims := jwt.MapClaims{

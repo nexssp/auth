@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nexssp/testkit"
@@ -110,6 +111,30 @@ func TestRateLimitedRequestBoundaryRequiresCompleteConfiguration(t *testing.T) {
 	}
 }
 
+func TestBoundaryOperationForRejectsMalformedOAuthProviderPaths(t *testing.T) {
+	for _, test := range []struct {
+		method string
+		path   string
+		want   BoundaryOperation
+		ok     bool
+	}{
+		{method: http.MethodPost, path: "/auth/oauth/google/begin", want: BoundaryOAuthBegin, ok: true},
+		{method: http.MethodGet, path: "/auth/oauth/google/callback", want: BoundaryOAuthCallback, ok: true},
+		{method: http.MethodPost, path: "/auth/oauth/google%2Fattacker/begin", want: BoundaryOAuthBegin, ok: true},
+		{method: http.MethodGet, path: "/auth/oauth/google%2Fattacker/callback", want: BoundaryOAuthCallback, ok: true},
+		{method: http.MethodPost, path: "/auth/%6Cogin", want: BoundaryLogin, ok: true},
+		{method: http.MethodPost, path: "/auth/oauth/a/b/begin"},
+		{method: http.MethodPost, path: "/auth/oauth//begin"},
+		{method: http.MethodGet, path: "/auth/oauth/a/b/callback"},
+		{method: http.MethodPost, path: "/auth/oauth/../begin"},
+	} {
+		got, ok := boundaryOperationFor(test.method, test.path)
+		if got != test.want || ok != test.ok {
+			t.Errorf("boundaryOperationFor(%q, %q) = (%q, %v), want (%q, %v)", test.method, test.path, got, ok, test.want, test.ok)
+		}
+	}
+}
+
 func TestHTTPHandlerMapsRateLimitResultsWithTestkit(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -136,6 +161,118 @@ func TestHTTPHandlerMapsRateLimitResultsWithTestkit(t *testing.T) {
 			suite := testkit.NewWithHandler(t, handler)
 			suite.POST("/auth/login", map[string]string{"identifier": "person@example.test", "password": "not-used"}).Do().ExpectStatus(test.status)
 		})
+	}
+}
+
+func TestHTTPHandlerRateLimitsBeforeParsingRequestBody(t *testing.T) {
+	limiter := &requestLimitStub{allowed: true}
+	next := &fakeBoundary{}
+	boundary, err := NewRateLimitedRequestBoundary(next, RateLimitConfig{
+		Default: limiter,
+		Key: func(context.Context, BoundaryOperation, *http.Request) (string, error) {
+			return "trusted-client-digest", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("create rate-limited boundary: %v", err)
+	}
+	handler, err := NewHTTPHandler(HTTPConfig{Service: &Service{}, Boundary: boundary})
+	if err != nil {
+		t.Fatalf("create HTTP handler: %v", err)
+	}
+
+	malformed := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/login", strings.NewReader("{"))
+	malformed.Header.Set("Content-Type", "application/json")
+	malformedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(malformedResponse, malformed)
+	if malformedResponse.Code != http.StatusBadRequest {
+		t.Fatalf("malformed request status = %d, want 400", malformedResponse.Code)
+	}
+	if len(limiter.keys) != 1 {
+		t.Fatalf("limiter calls for malformed body = %d, want one pre-body check", len(limiter.keys))
+	}
+	if len(next.calls) != 0 {
+		t.Fatalf("host boundary ran despite malformed body: %v", next.calls)
+	}
+
+	limiter.allowed = false
+	second := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/login", strings.NewReader(`{"identifier":"person@example.test","password":"unused"}`))
+	second.Header.Set("Content-Type", "application/json")
+	secondResponse := httptest.NewRecorder()
+	handler.ServeHTTP(secondResponse, second)
+	if secondResponse.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429 before parsing/authorization", secondResponse.Code)
+	}
+	if len(limiter.keys) != 2 {
+		t.Fatalf("limiter calls after two requests = %d, want exactly two", len(limiter.keys))
+	}
+}
+
+func TestHTTPHandlerRateLimitsEscapedOAuthPathBeforeParsingBody(t *testing.T) {
+	limiter := &requestLimitStub{allowed: true}
+	next := &fakeBoundary{}
+	boundary, err := NewRateLimitedRequestBoundary(next, RateLimitConfig{
+		Default: limiter,
+		Key: func(context.Context, BoundaryOperation, *http.Request) (string, error) {
+			return "trusted-client-digest", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("create rate-limited boundary: %v", err)
+	}
+	handler, err := NewHTTPHandler(HTTPConfig{Service: &Service{}, Boundary: boundary})
+	if err != nil {
+		t.Fatalf("create HTTP handler: %v", err)
+	}
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/oauth/google%2Fattacker/begin", strings.NewReader("{"))
+	request.Header.Set("Content-Type", "application/json")
+	if request.URL.Path != "/auth/oauth/google/attacker/begin" || request.URL.EscapedPath() != "/auth/oauth/google%2Fattacker/begin" {
+		t.Fatalf("test URL path pair = (%q, %q), want decoded path with escaped slash retained", request.URL.Path, request.URL.EscapedPath())
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("escaped OAuth malformed-body status = %d, want 400 from matched handler", response.Code)
+	}
+	if got, want := limiter.keys, []string{"auth:oauth_begin:trusted-client-digest"}; !equalStrings(got, want) {
+		t.Fatalf("pre-body limiter keys = %v, want %v", got, want)
+	}
+	if len(next.calls) != 0 {
+		t.Fatalf("host authorization ran despite malformed body: %v", next.calls)
+	}
+}
+
+func TestSecureHTTPHandlerPreservesPreBodyRateLimit(t *testing.T) {
+	limiter := &requestLimitStub{allowed: true}
+	next := &fakeBoundary{}
+	boundary, err := NewRateLimitedRequestBoundary(next, RateLimitConfig{
+		Default: limiter,
+		Key: func(context.Context, BoundaryOperation, *http.Request) (string, error) {
+			return "trusted-client-digest", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("create rate-limited boundary: %v", err)
+	}
+	handler, err := NewSecureHTTPHandler(HTTPConfig{Service: &Service{}, Boundary: boundary}, turnstileVerifierFunc(func(context.Context, string, string) error {
+		t.Fatal("Turnstile verification ran before the malformed request body was rejected")
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("create secure HTTP handler: %v", err)
+	}
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/login", strings.NewReader("{"))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("malformed request status = %d, want 400", response.Code)
+	}
+	if len(limiter.keys) != 1 {
+		t.Fatalf("limiter calls = %d, want exactly one before body parsing", len(limiter.keys))
+	}
+	if len(next.calls) != 0 {
+		t.Fatalf("host boundary ran despite malformed body: %v", next.calls)
 	}
 }
 

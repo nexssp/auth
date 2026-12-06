@@ -3,33 +3,72 @@ package ratelimit
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
+	"github.com/nexssp/kernel/action"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/time/rate"
 )
 
-// Limiter is the interface for distributed or local rate limiting.
-type Limiter interface {
-	Allow(ctx context.Context, key string) (bool, error)
-}
+// Limiter is an alias for Kernel's action.RateLimiter contract.
+type Limiter = action.RateLimiter
 
-// ── In‑memory limiter (token bucket per key) ────────────────────────────────
+// ── In-memory limiter (token bucket per key) ─────────────────────────────────
+
+const defaultMaxMemoryKeys = 1 << 16
+
+type memoryBucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
 
 type memoryLimiter struct {
-	mu    sync.RWMutex
-	m     map[string]*rate.Limiter
-	rps   rate.Limit
-	burst int
+	mu        sync.Mutex
+	m         map[string]memoryBucket
+	rps       rate.Limit
+	burst     int
+	maxKeys   int
+	idleTTL   time.Duration
+	lastPrune time.Time
+	overflow  *rate.Limiter
 }
 
-// NewMemoryLimiter creates a lock‑free per‑key token bucket limiter for single‑node.
+// NewMemoryLimiter creates a bounded per-key token bucket limiter for one node.
+// Once its key table is full, new keys share a conservative overflow bucket
+// rather than allocating unbounded process memory.
 func NewMemoryLimiter(rps float64, burst int) Limiter {
+	return NewMemoryLimiterWithMaxKeys(rps, burst, defaultMaxMemoryKeys)
+}
+
+// NewMemoryLimiterWithMaxKeys is NewMemoryLimiter with an explicit key-table
+// bound. A non-positive bound is treated as one key.
+func NewMemoryLimiterWithMaxKeys(rps float64, burst, maxKeys int) Limiter {
+	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps < 0 {
+		rps = 0
+	}
+	if burst < 0 {
+		burst = 0
+	}
+	if maxKeys < 1 {
+		maxKeys = 1
+	}
+	var idleTTL time.Duration
+	if rps > 0 && burst > 0 {
+		seconds := float64(burst) / rps
+		maxSeconds := float64(math.MaxInt64) / float64(time.Second)
+		if seconds < maxSeconds-1 {
+			idleTTL = time.Duration(seconds*float64(time.Second)) + time.Second
+		}
+	}
 	return &memoryLimiter{
-		m:     make(map[string]*rate.Limiter),
-		rps:   rate.Limit(rps),
-		burst: burst,
+		m:        make(map[string]memoryBucket),
+		rps:      rate.Limit(rps),
+		burst:    burst,
+		maxKeys:  maxKeys,
+		idleTTL:  idleTTL,
+		overflow: rate.NewLimiter(rate.Limit(rps), burst),
 	}
 }
 
@@ -37,23 +76,39 @@ func (l *memoryLimiter) Allow(_ context.Context, key string) (bool, error) {
 	if key == "" {
 		key = "global"
 	}
-	l.mu.RLock()
-	lim, ok := l.m[key]
-	l.mu.RUnlock()
-	if ok {
-		return lim.Allow(), nil
-	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if lim, ok = l.m[key]; ok {
-		return lim.Allow(), nil
+	now := time.Now()
+	bucket, ok := l.m[key]
+	if !ok {
+		if len(l.m) >= l.maxKeys {
+			l.pruneIdle(now)
+		}
+		if len(l.m) >= l.maxKeys {
+			limiter := l.overflow
+			l.mu.Unlock()
+			return limiter.Allow(), nil
+		}
+		bucket = memoryBucket{limiter: rate.NewLimiter(l.rps, l.burst), lastSeen: now}
+		l.m[key] = bucket
+	} else {
+		bucket.lastSeen = now
+		l.m[key] = bucket
 	}
-	lim = rate.NewLimiter(l.rps, l.burst)
-	l.m[key] = lim
-	return lim.Allow(), nil
+	l.mu.Unlock()
+	return bucket.limiter.Allow(), nil
 }
 
-// memoryLimiter implementation ... (omitted for brevity, same as previous but kept in file)
+func (l *memoryLimiter) pruneIdle(now time.Time) {
+	if l.idleTTL <= 0 || now.Sub(l.lastPrune) < time.Minute {
+		return
+	}
+	l.lastPrune = now
+	for key, bucket := range l.m {
+		if now.Sub(bucket.lastSeen) >= l.idleTTL {
+			delete(l.m, key)
+		}
+	}
+}
 
 type redisLimiter struct {
 	client *redis.Client

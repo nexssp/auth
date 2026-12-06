@@ -146,6 +146,10 @@ type Config struct {
 	OAuthProviders []OAuthConfig
 
 	MFAProviders map[string]MFAProvider
+	// MFAPepper protects low-entropy email MFA codes at rest. Supply at least
+	// 32 random bytes and share the same value across replicas; if omitted in
+	// development/test, the plugin generates a process-local pepper.
+	MFAPepper []byte
 
 	ActionCodeTTL time.Duration
 }

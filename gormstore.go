@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"time"
@@ -8,6 +9,12 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
+)
+
+const (
+	actionTokenTypeVerify = "verify"
+	actionTokenTypeReset  = "reset"
+	updateLockStrength    = "UPDATE"
 )
 
 // ---------------------------------------------------------------------
@@ -231,26 +238,98 @@ func (s *GORMStore) RevokeRefreshToken(ctx context.Context, tokenID string) erro
 	return s.db.WithContext(ctx).Where("token_id = ?", tokenID).Delete(&RefreshTokenModel{}).Error
 }
 
+func (s *GORMStore) RotateRefreshToken(ctx context.Context, oldTokenID, newTokenID string, expiry time.Time) (string, error) {
+	var userID string
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing RefreshTokenModel
+		if err := tx.Clauses(clause.Locking{Strength: updateLockStrength}).Where(
+			"token_id = ? AND expires_at > ?", oldTokenID, time.Now(),
+		).First(&existing).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrInvalidRefreshToken
+			}
+			return err
+		}
+		deleted := tx.Where("token_id = ? AND expires_at > ?", oldTokenID, time.Now()).Delete(&RefreshTokenModel{})
+		if deleted.Error != nil {
+			return deleted.Error
+		}
+		if deleted.RowsAffected != 1 {
+			return ErrInvalidRefreshToken
+		}
+		if err := tx.Create(&RefreshTokenModel{TokenID: newTokenID, UserID: existing.UserID, ExpiresAt: expiry}).Error; err != nil {
+			return err
+		}
+		userID = existing.UserID
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return userID, nil
+}
+
 func (s *GORMStore) RevokeAllUserTokens(ctx context.Context, userID string) error {
 	return s.db.WithContext(ctx).Where("user_id = ?", userID).Delete(&RefreshTokenModel{}).Error
 }
 
 func (s *GORMStore) CreateVerificationToken(ctx context.Context, userID, token string, expiry time.Time) error {
-	return s.db.WithContext(ctx).Create(&ActionTokenModel{Token: actionTokenKey(token), Type: "verify", UserID: userID, ExpiresAt: expiry}).Error
+	return s.db.WithContext(ctx).Create(&ActionTokenModel{Token: actionTokenKey(token), Type: actionTokenTypeVerify, UserID: userID, ExpiresAt: expiry}).Error
 }
 
 func (s *GORMStore) GetVerificationToken(ctx context.Context, token string) (string, error) {
-	return s.getActionToken(ctx, token, "verify")
+	return s.getActionToken(ctx, token, actionTokenTypeVerify)
 }
 
 func (s *GORMStore) DeleteVerificationToken(ctx context.Context, token string) error {
-	return s.db.WithContext(ctx).Where("token = ? AND type = ?", actionTokenKey(token), "verify").Delete(&ActionTokenModel{}).Error
+	return s.db.WithContext(ctx).Where("token = ? AND type = ?", actionTokenKey(token), actionTokenTypeVerify).Delete(&ActionTokenModel{}).Error
+}
+
+func (s *GORMStore) ConfirmEmailWithToken(ctx context.Context, token string, updatedAt time.Time) (*User, error) {
+	var user *User
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		actionToken, err := consumeActionToken(tx, token, actionTokenTypeVerify, time.Now(), ErrInvalidVerificationToken)
+		if err != nil {
+			return err
+		}
+		result := tx.Model(&UserModel{}).Where("id = ?", actionToken.UserID).Updates(map[string]any{
+			"verified": true, "updated_at": updatedAt,
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			var existing UserModel
+			if err := tx.Clauses(clause.Locking{Strength: updateLockStrength}).Where("id = ?", actionToken.UserID).First(&existing).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrAccountNotFound
+				}
+				return err
+			}
+			if !existing.Verified {
+				return errors.New("auth: email confirmation did not persist")
+			}
+		}
+		if err := tx.Where("user_id = ?", actionToken.UserID).Delete(&RefreshTokenModel{}).Error; err != nil {
+			return err
+		}
+		var model UserModel
+		if err := tx.Where("id = ?", actionToken.UserID).First(&model).Error; err != nil {
+			return err
+		}
+		user = mapToUser(&model)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return user, nil
 }
 
 func (s *GORMStore) ConsumeVerificationToken(ctx context.Context, userID, token string) error {
 	result := s.db.WithContext(ctx).Where(
 		"token = ? AND type = ? AND user_id = ? AND expires_at > ?",
-		actionTokenKey(token), "verify", userID, time.Now(),
+		actionTokenKey(token), actionTokenTypeVerify, userID, time.Now(),
 	).Delete(&ActionTokenModel{})
 	if result.Error != nil {
 		return result.Error
@@ -262,15 +341,63 @@ func (s *GORMStore) ConsumeVerificationToken(ctx context.Context, userID, token 
 }
 
 func (s *GORMStore) CreateResetToken(ctx context.Context, userID, token string, expiry time.Time) error {
-	return s.db.WithContext(ctx).Create(&ActionTokenModel{Token: actionTokenKey(token), Type: "reset", UserID: userID, ExpiresAt: expiry}).Error
+	return s.db.WithContext(ctx).Create(&ActionTokenModel{Token: actionTokenKey(token), Type: actionTokenTypeReset, UserID: userID, ExpiresAt: expiry}).Error
 }
 
 func (s *GORMStore) GetResetToken(ctx context.Context, token string) (string, error) {
-	return s.getActionToken(ctx, token, "reset")
+	return s.getActionToken(ctx, token, actionTokenTypeReset)
 }
 
 func (s *GORMStore) DeleteResetToken(ctx context.Context, token string) error {
-	return s.db.WithContext(ctx).Where("token = ? AND type = ?", actionTokenKey(token), "reset").Delete(&ActionTokenModel{}).Error
+	return s.db.WithContext(ctx).Where("token = ? AND type = ?", actionTokenKey(token), actionTokenTypeReset).Delete(&ActionTokenModel{}).Error
+}
+
+func (s *GORMStore) ResetPasswordWithToken(ctx context.Context, token string, hashPassword func() ([]byte, error), updatedAt time.Time) error {
+	if hashPassword == nil {
+		return errors.New("password hash callback is required")
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		actionToken, consumeErr := consumeActionToken(tx, token, actionTokenTypeReset, time.Now(), ErrInvalidResetToken)
+		if consumeErr != nil {
+			return consumeErr
+		}
+		var user UserModel
+		if userErr := tx.Clauses(clause.Locking{Strength: updateLockStrength}).Where("id = ?", actionToken.UserID).First(&user).Error; userErr != nil {
+			if errors.Is(userErr, gorm.ErrRecordNotFound) {
+				return ErrAccountNotFound
+			}
+			return userErr
+		}
+		passwordHash, err := hashPassword()
+		if err != nil {
+			return err
+		}
+		result := tx.Model(&UserModel{}).Where("id = ?", actionToken.UserID).Updates(map[string]any{
+			"password": passwordHash, "updated_at": updatedAt,
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		// MySQL may report zero changed rows for a matched no-op update.
+		if result.RowsAffected == 0 {
+			var existing UserModel
+			if err := tx.Clauses(clause.Locking{Strength: updateLockStrength}).Where("id = ?", actionToken.UserID).First(&existing).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrAccountNotFound
+				}
+				return err
+			}
+			if !bytes.Equal(existing.Password, passwordHash) {
+				return errors.New("auth: password update did not persist requested password")
+			}
+		} else if result.RowsAffected != 1 {
+			return errors.New("auth: password update affected multiple accounts")
+		}
+		if revokeErr := tx.Where("user_id = ?", actionToken.UserID).Delete(&RefreshTokenModel{}).Error; revokeErr != nil {
+			return revokeErr
+		}
+		return tx.Where("user_id = ? AND type IN ?", actionToken.UserID, []string{actionTokenTypeReset, actionTokenTypeVerify}).Delete(&ActionTokenModel{}).Error
+	})
 }
 
 func (s *GORMStore) GetOAuthAccount(ctx context.Context, provider, providerUserID string) (string, error) {
@@ -302,6 +429,29 @@ func (s *GORMStore) getActionToken(ctx context.Context, token, typ string) (stri
 		return "", errors.New("invalid or expired token")
 	}
 	return m.UserID, nil
+}
+
+func consumeActionToken(tx *gorm.DB, token, typ string, now time.Time, invalidTokenError error) (ActionTokenModel, error) {
+	var actionToken ActionTokenModel
+	if err := tx.Clauses(clause.Locking{Strength: updateLockStrength}).Where(
+		"token = ? AND type = ? AND expires_at > ?", actionTokenKey(token), typ, now,
+	).First(&actionToken).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ActionTokenModel{}, invalidTokenError
+		}
+		return ActionTokenModel{}, err
+	}
+	deleted := tx.Where(
+		"token = ? AND type = ? AND user_id = ? AND expires_at > ?",
+		actionTokenKey(token), typ, actionToken.UserID, now,
+	).Delete(&ActionTokenModel{})
+	if deleted.Error != nil {
+		return ActionTokenModel{}, deleted.Error
+	}
+	if deleted.RowsAffected != 1 {
+		return ActionTokenModel{}, invalidTokenError
+	}
+	return actionToken, nil
 }
 
 func mapToUser(m *UserModel) *User {

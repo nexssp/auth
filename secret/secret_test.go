@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/nexssp/auth/secret"
@@ -36,7 +37,12 @@ func TestSecretString_Masking(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(b) != `{"password":"********"}` {
-		t.Errorf("expected JSON to be masked, got %s", string(b))
+		t.Errorf("expected masked string, got %s", string(b))
+	}
+	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x"} {
+		if got := fmt.Sprintf(format, s); got != "********" {
+			t.Errorf("fmt.Sprintf(%q, secret) = %q, want masked value", format, got)
+		}
 	}
 }
 

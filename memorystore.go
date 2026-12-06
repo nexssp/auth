@@ -148,14 +148,14 @@ func (s *memoryStore) GetTenantFeatures(_ context.Context, tenantID string) ([]s
 func (s *memoryStore) CreateRefreshToken(_ context.Context, userID, tokenID string, expiry time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tokens[tokenID] = tokenEntry{userID: userID, typ: "refresh", expiry: expiry}
+	s.tokens[tokenID] = tokenEntry{userID: userID, typ: tokenUseRefresh, expiry: expiry}
 	return nil
 }
 
 func (s *memoryStore) ValidateRefreshToken(_ context.Context, tokenID string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if entry, ok := s.tokens[tokenID]; ok && entry.typ == "refresh" && time.Now().Before(entry.expiry) {
+	if entry, ok := s.tokens[tokenID]; ok && entry.typ == tokenUseRefresh && time.Now().Before(entry.expiry) {
 		return entry.userID, nil
 	}
 	return "", errors.New("invalid")
@@ -166,6 +166,18 @@ func (s *memoryStore) RevokeRefreshToken(_ context.Context, tokenID string) erro
 	delete(s.tokens, tokenID)
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *memoryStore) RotateRefreshToken(_ context.Context, oldTokenID, newTokenID string, expiry time.Time) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.tokens[oldTokenID]
+	if !ok || entry.typ != tokenUseRefresh || !time.Now().Before(entry.expiry) {
+		return "", ErrInvalidRefreshToken
+	}
+	delete(s.tokens, oldTokenID)
+	s.tokens[newTokenID] = tokenEntry{userID: entry.userID, typ: tokenUseRefresh, expiry: expiry}
+	return entry.userID, nil
 }
 
 func (s *memoryStore) RevokeAllUserTokens(_ context.Context, userID string) error {
@@ -180,15 +192,40 @@ func (s *memoryStore) RevokeAllUserTokens(_ context.Context, userID string) erro
 }
 
 func (s *memoryStore) CreateVerificationToken(_ context.Context, u, t string, exp time.Time) error {
-	return s.setToken(t, "verify", u, exp)
+	return s.setToken(t, actionTokenTypeVerify, u, exp)
 }
 
 func (s *memoryStore) GetVerificationToken(_ context.Context, t string) (string, error) {
-	return s.getToken(t, "verify")
+	return s.getToken(t, actionTokenTypeVerify)
 }
 
 func (s *memoryStore) DeleteVerificationToken(_ context.Context, t string) error {
 	return s.delToken(t)
+}
+
+func (s *memoryStore) ConfirmEmailWithToken(_ context.Context, token string, updatedAt time.Time) (*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := actionTokenKey(token)
+	entry, ok := s.tokens[key]
+	if !ok || entry.typ != actionTokenTypeVerify || !time.Now().Before(entry.expiry) {
+		return nil, ErrInvalidVerificationToken
+	}
+	email, ok := s.ids[entry.userID]
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	user := s.users[email]
+	user.Verified = true
+	user.UpdatedAt = updatedAt
+	s.users[email] = user
+	delete(s.tokens, key)
+	for tokenID, existing := range s.tokens {
+		if existing.typ == tokenUseRefresh && existing.userID == user.ID {
+			delete(s.tokens, tokenID)
+		}
+	}
+	return &user, nil
 }
 
 func (s *memoryStore) ConsumeVerificationToken(_ context.Context, userID, token string) error {
@@ -197,7 +234,7 @@ func (s *memoryStore) ConsumeVerificationToken(_ context.Context, userID, token 
 
 	key := actionTokenKey(token)
 	entry, ok := s.tokens[key]
-	if !ok || entry.typ != "verify" || entry.userID != userID || !time.Now().Before(entry.expiry) {
+	if !ok || entry.typ != actionTokenTypeVerify || entry.userID != userID || !time.Now().Before(entry.expiry) {
 		return ErrInvalidVerificationToken
 	}
 	delete(s.tokens, key)
@@ -205,15 +242,48 @@ func (s *memoryStore) ConsumeVerificationToken(_ context.Context, userID, token 
 }
 
 func (s *memoryStore) CreateResetToken(_ context.Context, u, t string, exp time.Time) error {
-	return s.setToken(t, "reset", u, exp)
+	return s.setToken(t, actionTokenTypeReset, u, exp)
 }
 
 func (s *memoryStore) GetResetToken(_ context.Context, t string) (string, error) {
-	return s.getToken(t, "reset")
+	return s.getToken(t, actionTokenTypeReset)
 }
 
 func (s *memoryStore) DeleteResetToken(_ context.Context, t string) error {
 	return s.delToken(t)
+}
+
+func (s *memoryStore) ResetPasswordWithToken(_ context.Context, token string, hashPassword func() ([]byte, error), updatedAt time.Time) error {
+	if hashPassword == nil {
+		return errors.New("password hash callback is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := actionTokenKey(token)
+	entry, ok := s.tokens[key]
+	if !ok || entry.typ != actionTokenTypeReset || !time.Now().Before(entry.expiry) {
+		return ErrInvalidResetToken
+	}
+	email, ok := s.ids[entry.userID]
+	if !ok {
+		return ErrAccountNotFound
+	}
+	delete(s.tokens, key)
+	passwordHash, err := hashPassword()
+	if err != nil {
+		s.tokens[key] = entry
+		return err
+	}
+	user := s.users[email]
+	user.Password = append([]byte(nil), passwordHash...)
+	user.UpdatedAt = updatedAt
+	s.users[email] = user
+	for tokenID, existing := range s.tokens {
+		if existing.userID == user.ID && (existing.typ == tokenUseRefresh || existing.typ == actionTokenTypeReset || existing.typ == actionTokenTypeVerify) {
+			delete(s.tokens, tokenID)
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------

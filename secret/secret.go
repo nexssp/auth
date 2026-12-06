@@ -31,6 +31,13 @@ func (s String) String() string {
 	return "********"
 }
 
+// Format ensures fmt never bypasses String masking with verbs such as %#v.
+func (s String) Format(state fmt.State, _ rune) {
+	if _, err := state.Write([]byte(s.String())); err != nil {
+		return
+	}
+}
+
 // MarshalJSON prevents secrets from leaking in API responses.
 func (s String) MarshalJSON() ([]byte, error) {
 	if s == "" {

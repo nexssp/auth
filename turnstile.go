@@ -180,6 +180,19 @@ type TurnstileRequestBoundary struct {
 	required map[BoundaryOperation]struct{}
 }
 
+// PreflightAuthRequest forwards a rate-limit preflight when the wrapped host
+// boundary supports it, preserving the check-before-body-read ordering in the
+// package HTTP handler. Other host boundaries need no preflight and pass through.
+func (boundary *TurnstileRequestBoundary) PreflightAuthRequest(ctx context.Context, operation BoundaryOperation, request *http.Request) (context.Context, error) {
+	if boundary == nil || boundary.next == nil {
+		return nil, ErrTurnstileConfiguration
+	}
+	if preflight, ok := boundary.next.(PreBodyRequestBoundary); ok {
+		return preflight.PreflightAuthRequest(ctx, operation, request)
+	}
+	return ctx, nil
+}
+
 // AuthorizeAuthRequest applies the host's checks first, then verifies a required
 // Turnstile response before the auth service can consume credentials.
 func (boundary *TurnstileRequestBoundary) AuthorizeAuthRequest(ctx context.Context, operation BoundaryOperation, request *http.Request, responseToken string) error {

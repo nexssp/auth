@@ -23,6 +23,19 @@ const (
 	httpProviderApple   = "apple"
 )
 
+var exactBoundaryOperations = map[string]BoundaryOperation{
+	http.MethodPost + " /auth/login":            BoundaryLogin,
+	http.MethodPost + " /auth/register":         BoundaryRegister,
+	http.MethodPost + " /auth/logout":           BoundaryLogout,
+	http.MethodPost + " /auth/password/forgot":  BoundaryPasswordReset,
+	http.MethodPost + " /auth/password/reset":   BoundaryPasswordReset,
+	http.MethodPost + " /auth/email/verify":     BoundaryEmailVerify,
+	http.MethodPost + " /auth/email/resend":     BoundaryEmailVerify,
+	http.MethodPost + " /auth/oauth/link":       BoundaryOAuthLink,
+	http.MethodPost + " /auth/desktop/start":    BoundaryDesktopStart,
+	http.MethodPost + " /auth/desktop/exchange": BoundaryDesktopExchange,
+}
+
 var (
 	ErrRequestDenied = errors.New("authentication request denied by host boundary")
 	ErrRateLimited   = errors.New("authentication request rate limited by host boundary")
@@ -50,6 +63,13 @@ const (
 // does not accept or trust forwarded IP headers itself.
 type RequestBoundary interface {
 	AuthorizeAuthRequest(ctx context.Context, operation BoundaryOperation, request *http.Request, turnstileToken string) error
+}
+
+// PreBodyRequestBoundary optionally performs rate limiting before the handler
+// reads an untrusted request body. The returned context is passed to the normal
+// authorization call after parsing, where content-dependent checks can run.
+type PreBodyRequestBoundary interface {
+	PreflightAuthRequest(ctx context.Context, operation BoundaryOperation, request *http.Request) (context.Context, error)
 }
 
 // OAuthCallbackOutcome gives the trusted host enough context to restore its
@@ -108,8 +128,71 @@ func (handler *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	if operation, ok := boundaryOperationFor(r.Method, r.URL.EscapedPath()); ok {
+		if preflight, supported := handler.boundary.(PreBodyRequestBoundary); supported {
+			ctx, err := preflight.PreflightAuthRequest(r.Context(), operation, r)
+			if err != nil {
+				handler.writeBoundaryError(w, err)
+				return
+			}
+			r = r.WithContext(ctx)
+		}
+	}
 	r = r.WithContext(WithHTTPExchange(r.Context(), r, w))
 	handler.mux.ServeHTTP(w, r)
+}
+
+func boundaryOperationFor(method, escapedPath string) (BoundaryOperation, bool) {
+	segments, ok := unescapePathSegments(escapedPath)
+	if !ok {
+		return "", false
+	}
+	if !segmentsContainSlash(segments) {
+		path := "/" + strings.Join(segments, "/")
+		if operation, ok := exactBoundaryOperations[method+" "+path]; ok {
+			return operation, true
+		}
+	}
+	if method == http.MethodPost && hasSingleOAuthProviderSegment(segments, "begin") {
+		return BoundaryOAuthBegin, true
+	}
+	if (method == http.MethodGet || method == http.MethodPost) && hasSingleOAuthProviderSegment(segments, "callback") {
+		return BoundaryOAuthCallback, true
+	}
+	return "", false
+}
+
+func unescapePathSegments(escapedPath string) ([]string, bool) {
+	if !strings.HasPrefix(escapedPath, "/") {
+		return nil, false
+	}
+	rawSegments := strings.Split(strings.TrimPrefix(escapedPath, "/"), "/")
+	segments := make([]string, len(rawSegments))
+	for index, rawSegment := range rawSegments {
+		segment, err := url.PathUnescape(rawSegment)
+		if err != nil {
+			return nil, false
+		}
+		segments[index] = segment
+	}
+	return segments, true
+}
+
+func segmentsContainSlash(segments []string) bool {
+	for _, segment := range segments {
+		if strings.Contains(segment, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSingleOAuthProviderSegment(segments []string, suffix string) bool {
+	if len(segments) != 4 || segments[0] != "auth" || segments[1] != "oauth" || segments[3] != suffix {
+		return false
+	}
+	provider := segments[2]
+	return provider != "" && provider != "." && provider != ".."
 }
 
 type loginRequest struct {
@@ -435,16 +518,20 @@ func (handler *HTTPHandler) desktopExchange(w http.ResponseWriter, r *http.Reque
 
 func (handler *HTTPHandler) authorize(w http.ResponseWriter, r *http.Request, operation BoundaryOperation, turnstileToken string) bool {
 	if err := handler.boundary.AuthorizeAuthRequest(r.Context(), operation, r, turnstileToken); err != nil {
-		status := http.StatusForbidden
-		if errors.Is(err, ErrRateLimited) {
-			status = http.StatusTooManyRequests
-		} else if errors.Is(err, ErrTurnstileUnavailable) || errors.Is(err, ErrRateLimiterUnavailable) {
-			status = http.StatusServiceUnavailable
-		}
-		handler.writeJSON(w, status, map[string]string{jsonErrorKey: "Authentication request was not accepted."})
+		handler.writeBoundaryError(w, err)
 		return false
 	}
 	return true
+}
+
+func (handler *HTTPHandler) writeBoundaryError(w http.ResponseWriter, err error) {
+	status := http.StatusForbidden
+	if errors.Is(err, ErrRateLimited) {
+		status = http.StatusTooManyRequests
+	} else if errors.Is(err, ErrTurnstileUnavailable) || errors.Is(err, ErrRateLimiterUnavailable) {
+		status = http.StatusServiceUnavailable
+	}
+	handler.writeJSON(w, status, map[string]string{jsonErrorKey: "Authentication request was not accepted."})
 }
 
 func (handler *HTTPHandler) decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

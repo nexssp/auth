@@ -2,7 +2,10 @@ package auth_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -328,5 +331,439 @@ func TestGORMStore_ConsumesVerificationTokenAtomically(t *testing.T) {
 	}
 	if err := consumer.ConsumeVerificationToken(ctx, "account-1", token); err == nil {
 		t.Fatal("verification token was consumed more than once")
+	}
+}
+
+func TestGORMStore_RotatesRefreshTokenOnceUnderConcurrency(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "rotate.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatalf("create store: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.CreateUser(ctx, &auth.User{ID: "user-rotate", Email: "rotate@example.test", Password: []byte("old")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRefreshToken(ctx, "user-rotate", "old-refresh", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rotator, ok := any(store).(auth.RefreshTokenRotator)
+	if !ok {
+		t.Fatal("GORMStore does not implement RefreshTokenRotator")
+	}
+
+	const attempts = 12
+	errs := make(chan error, attempts)
+	var wait sync.WaitGroup
+	for i := range attempts {
+		wait.Add(1)
+		go func(i int) {
+			defer wait.Done()
+			_, err := rotator.RotateRefreshToken(ctx, "old-refresh", fmt.Sprintf("replacement-%d", i), time.Now().Add(time.Hour))
+			errs <- err
+		}(i)
+	}
+	wait.Wait()
+	close(errs)
+	successes := 0
+	for err := range errs {
+		if err == nil {
+			successes++
+		} else if !errors.Is(err, auth.ErrInvalidRefreshToken) {
+			t.Fatalf("unexpected rotation error: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("successful rotations = %d, want exactly one", successes)
+	}
+	if _, err := store.ValidateRefreshToken(ctx, "old-refresh"); err == nil {
+		t.Fatal("old refresh token remained valid after rotation")
+	}
+}
+
+func TestGORMStore_ResetAndVerificationTransitionsAreAtomic(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "lifecycle.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatalf("create store: %v", err)
+	}
+	ctx := context.Background()
+	resetUser := &auth.User{ID: "user-reset", Email: "reset@example.test", Password: []byte("old-hash")}
+	if err := store.CreateUser(ctx, resetUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRefreshToken(ctx, resetUser.ID, "reset-refresh", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, resetUser.ID, "reset-once", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, resetUser.ID, "reset-second", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateVerificationToken(ctx, resetUser.ID, "pending-mfa-code", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	resetter, ok := any(store).(auth.PasswordResetTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement PasswordResetTokenConsumer")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "reset-once", func() ([]byte, error) { return []byte("new-hash"), nil }, time.Now()); err != nil {
+		t.Fatalf("atomic password reset: %v", err)
+	}
+	updated, err := store.GetUserByID(ctx, resetUser.ID)
+	if err != nil || string(updated.Password) != "new-hash" {
+		t.Fatalf("updated password = %q, err=%v", updated.Password, err)
+	}
+	if _, err := store.ValidateRefreshToken(ctx, "reset-refresh"); err == nil {
+		t.Fatal("password reset did not revoke prior refresh token")
+	}
+	if _, err := store.GetResetToken(ctx, "reset-second"); err == nil {
+		t.Fatal("password reset did not revoke the account's other reset token")
+	}
+	if _, err := store.GetVerificationToken(ctx, "pending-mfa-code"); err == nil {
+		t.Fatal("password reset did not invalidate pending verification/MFA code")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "reset-once", func() ([]byte, error) { return []byte("replay"), nil }, time.Now()); !errors.Is(err, auth.ErrInvalidResetToken) {
+		t.Fatalf("reset replay error = %v, want ErrInvalidResetToken", err)
+	}
+
+	verifyUser := &auth.User{ID: "user-verify", Email: "verify@example.test", Password: []byte("hash")}
+	if err := store.CreateUser(ctx, verifyUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRefreshToken(ctx, verifyUser.ID, "verify-refresh", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateVerificationToken(ctx, verifyUser.ID, "verify-once", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	verifier, ok := any(store).(auth.EmailVerificationTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement EmailVerificationTokenConsumer")
+	}
+	verified, err := verifier.ConfirmEmailWithToken(ctx, "verify-once", time.Now())
+	if err != nil || !verified.Verified {
+		t.Fatalf("email verification result = %+v, err=%v", verified, err)
+	}
+	if _, err := store.ValidateRefreshToken(ctx, "verify-refresh"); err == nil {
+		t.Fatal("email verification did not revoke prior refresh token")
+	}
+	if _, err := verifier.ConfirmEmailWithToken(ctx, "verify-once", time.Now()); !errors.Is(err, auth.ErrInvalidVerificationToken) {
+		t.Fatalf("verification replay error = %v, want ErrInvalidVerificationToken", err)
+	}
+}
+
+func TestGORMStore_FailedResetRollsBackTokenConsumption(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "rollback.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatalf("create store: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.CreateResetToken(ctx, "missing-user", "rollback-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	resetter, ok := any(store).(auth.PasswordResetTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement PasswordResetTokenConsumer")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "rollback-token", func() ([]byte, error) { return []byte("hash"), nil }, time.Now()); !errors.Is(err, auth.ErrAccountNotFound) {
+		t.Fatalf("reset missing account error = %v, want ErrAccountNotFound", err)
+	}
+	if userID, err := store.GetResetToken(ctx, "rollback-token"); err != nil || userID != "missing-user" {
+		t.Fatalf("failed transaction consumed reset token: userID=%q err=%v", userID, err)
+	}
+}
+
+func TestGORMStore_ResetHashesOnlyAfterTokenValidationAndRollsBackHashFailure(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "hash-callback.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	user := &auth.User{ID: "user-hash-callback", Email: "hash-callback@example.test", Password: []byte("old-hash")}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, user.ID, "hash-callback-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	resetter, ok := any(store).(auth.PasswordResetTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement PasswordResetTokenConsumer")
+	}
+	called := false
+	hashPassword := func() ([]byte, error) {
+		called = true
+		return nil, errors.New("simulated hash failure")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "not-a-valid-token", hashPassword, time.Now()); !errors.Is(err, auth.ErrInvalidResetToken) {
+		t.Fatalf("invalid reset token error = %v, want ErrInvalidResetToken", err)
+	}
+	if called {
+		t.Fatal("password hashing ran before reset-token validation")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "hash-callback-token", hashPassword, time.Now()); err == nil {
+		t.Fatal("reset succeeded despite a simulated password-hash failure")
+	}
+	if !called {
+		t.Fatal("password hashing callback was not called for a valid reset token")
+	}
+	if userID, err := store.GetResetToken(ctx, "hash-callback-token"); err != nil || userID != user.ID {
+		t.Fatalf("hash failure consumed reset token: userID=%q err=%v", userID, err)
+	}
+	updated, err := store.GetUserByID(ctx, user.ID)
+	if err != nil || string(updated.Password) != "old-hash" {
+		t.Fatalf("hash failure changed stored password: user=%+v err=%v", updated, err)
+	}
+}
+
+func TestGORMStore_ResetRequiresAffectedUserRow(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "deleted-user.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	user := &auth.User{ID: "user-deleted-during-reset", Email: "deleted-during-reset@example.test", Password: []byte("old-hash")}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, user.ID, "deleted-user-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TRIGGER delete_reset_user_before_update BEFORE UPDATE ON auth_users BEGIN DELETE FROM auth_users WHERE id = OLD.id; SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	resetter, ok := any(store).(auth.PasswordResetTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement PasswordResetTokenConsumer")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "deleted-user-token", func() ([]byte, error) { return []byte("new-hash"), nil }, time.Now()); !errors.Is(err, auth.ErrAccountNotFound) {
+		t.Fatalf("zero-row password update error = %v, want ErrAccountNotFound", err)
+	}
+	if userID, err := store.GetResetToken(ctx, "deleted-user-token"); err != nil || userID != user.ID {
+		t.Fatalf("zero-row update consumed reset token: userID=%q err=%v", userID, err)
+	}
+	updated, err := store.GetUserByID(ctx, user.ID)
+	if err != nil || string(updated.Password) != "old-hash" {
+		t.Fatalf("failed reset did not roll back concurrent deletion: user=%+v err=%v", updated, err)
+	}
+}
+
+func TestGORMStore_ResetAcceptsMySQLStyleNoOpUpdate(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "reset-noop.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	user := &auth.User{
+		ID: "user-reset-noop", Email: "reset-noop@example.test", Password: []byte("same-hash"),
+		UpdatedAt: time.Date(2026, time.December, 6, 20, 30, 0, 0, time.UTC),
+	}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	existing, err := store.GetUserByID(ctx, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, user.ID, "reset-noop-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TRIGGER ignore_reset_noop_update BEFORE UPDATE ON auth_users BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	result := db.Model(&auth.UserModel{}).Where("id = ?", user.ID).Updates(map[string]any{
+		"password": existing.Password, "updated_at": existing.UpdatedAt,
+	})
+	if result.Error != nil || result.RowsAffected != 0 {
+		t.Fatalf("SQLite no-op simulation = (rows=%d, err=%v), want zero affected rows", result.RowsAffected, result.Error)
+	}
+	resetter, ok := any(store).(auth.PasswordResetTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement PasswordResetTokenConsumer")
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "reset-noop-token", func() ([]byte, error) {
+		return existing.Password, nil
+	}, existing.UpdatedAt); err != nil {
+		t.Fatalf("reset with unchanged password/timestamp: %v", err)
+	}
+	if _, err := store.GetResetToken(ctx, "reset-noop-token"); err == nil {
+		t.Fatal("successful no-op reset did not consume reset token")
+	}
+	ignoredUser := &auth.User{ID: "user-reset-ignored", Email: "reset-ignored@example.test", Password: []byte("old-hash")}
+	if err := store.CreateUser(ctx, ignoredUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, ignoredUser.ID, "reset-ignored-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetter.ResetPasswordWithToken(ctx, "reset-ignored-token", func() ([]byte, error) {
+		return []byte("new-hash"), nil
+	}, time.Now()); err == nil {
+		t.Fatal("reset succeeded although the ignored update did not store the requested hash")
+	}
+	if userID, err := store.GetResetToken(ctx, "reset-ignored-token"); err != nil || userID != ignoredUser.ID {
+		t.Fatalf("ignored update consumed reset token: userID=%q err=%v", userID, err)
+	}
+}
+
+func TestGORMStore_ConfirmEmailAcceptsNoOpUpdateWhenAccountExists(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "confirm-noop.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	updatedAt := time.Date(2026, time.December, 6, 20, 0, 0, 0, time.UTC)
+	user := &auth.User{ID: "user-confirm-noop", Email: "confirm-noop@example.test", Password: []byte("hash"), Verified: true, UpdatedAt: updatedAt}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateVerificationToken(ctx, user.ID, "confirm-noop-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TRIGGER ignore_email_confirmation_update BEFORE UPDATE ON auth_users BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	verifier, ok := any(store).(auth.EmailVerificationTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement EmailVerificationTokenConsumer")
+	}
+	confirmed, err := verifier.ConfirmEmailWithToken(ctx, "confirm-noop-token", updatedAt)
+	if err != nil || confirmed == nil || !confirmed.Verified {
+		t.Fatalf("no-op email confirmation = (%+v, %v), want existing verified account", confirmed, err)
+	}
+}
+
+func TestGORMStore_ConfirmEmailRejectsSkippedUpdateForUnverifiedAccount(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "confirm-skipped.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	store, err := auth.NewGORMStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	user := &auth.User{ID: "user-confirm-skipped", Email: "confirm-skipped@example.test", Password: []byte("hash")}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateVerificationToken(ctx, user.ID, "confirm-skipped-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TRIGGER ignore_unverified_confirmation BEFORE UPDATE ON auth_users BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	verifier, ok := any(store).(auth.EmailVerificationTokenConsumer)
+	if !ok {
+		t.Fatal("GORMStore does not implement EmailVerificationTokenConsumer")
+	}
+	confirmed, err := verifier.ConfirmEmailWithToken(ctx, "confirm-skipped-token", time.Now())
+	if err == nil || confirmed != nil {
+		t.Fatalf("skipped confirmation = (%+v, %v), want error and rollback", confirmed, err)
+	}
+	if userID, err := store.GetVerificationToken(ctx, "confirm-skipped-token"); err != nil || userID != user.ID {
+		t.Fatalf("skipped confirmation consumed token: userID=%q err=%v", userID, err)
+	}
+	unchanged, err := store.GetUserByID(ctx, user.ID)
+	if err != nil || unchanged.Verified {
+		t.Fatalf("skipped confirmation changed account verification state: user=%+v err=%v", unchanged, err)
+	}
+}
+
+func TestMemoryStore_ResetHashFailureRestoresToken(t *testing.T) {
+	store := auth.NewMemoryStore()
+	ctx := context.Background()
+	user := &auth.User{ID: "memory-reset-user", Email: "memory-reset@example.test", Password: []byte("old-hash")}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateResetToken(ctx, user.ID, "memory-reset-token", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	resetter, ok := store.(auth.PasswordResetTokenConsumer)
+	if !ok {
+		t.Fatal("memory store does not implement PasswordResetTokenConsumer")
+	}
+	hashErr := errors.New("simulated hash failure")
+	if err := resetter.ResetPasswordWithToken(ctx, "memory-reset-token", func() ([]byte, error) {
+		return nil, hashErr
+	}, time.Now()); !errors.Is(err, hashErr) {
+		t.Fatalf("reset hash error = %v, want simulated hash failure", err)
+	}
+	if userID, err := store.GetResetToken(ctx, "memory-reset-token"); err != nil || userID != user.ID {
+		t.Fatalf("failed hash consumed memory reset token: userID=%q err=%v", userID, err)
+	}
+	updated, err := store.GetUserByID(ctx, user.ID)
+	if err != nil || string(updated.Password) != "old-hash" {
+		t.Fatalf("failed hash changed memory password: user=%+v err=%v", updated, err)
 	}
 }

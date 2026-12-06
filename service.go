@@ -83,6 +83,14 @@ type AccountStore interface {
 	LinkProviderIdentity(ctx context.Context, userID, provider, subject, emailAtLink string) error
 }
 
+// AuthenticatedProviderIdentityLinker conditionally links an identity only if
+// the account still has the expected email and AuthVersion. The check and link
+// must be one database transaction so a concurrent password reset cannot race
+// the session check performed by the service.
+type AuthenticatedProviderIdentityLinker interface {
+	LinkProviderIdentityForSession(ctx context.Context, userID, expectedEmail string, expectedAuthVersion uint64, provider, subject, emailAtLink string) error
+}
+
 // RegistrationAttempt carries user input and optional host-defined registration
 // context. The core passes invite and terms fields through without applying policy.
 type RegistrationAttempt struct {
@@ -142,6 +150,7 @@ type PendingOAuthState struct {
 	Verifier                    string
 	RedirectURL                 string
 	LinkSubject                 string
+	LinkAuthVersion             *uint64
 	Registration                RegistrationAttempt
 	DesktopState                string
 	BrowserSessionBindingDigest string
@@ -311,6 +320,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, identifier, password
 	account, err := s.config.Accounts.FindByIdentifier(ctx, identifier)
 	if err != nil {
 		if errors.Is(err, ErrAccountNotFound) {
+			burnPasswordVerification(password)
 			return Account{}, ErrInvalidCredentials
 		}
 		return Account{}, fmt.Errorf("auth: find account: %w", err)
@@ -416,11 +426,11 @@ func (s *Service) ResetPassword(ctx context.Context, token, password, confirmati
 	if len(password) < PasswordMinBytes || len(password) > PasswordMaxBytes || password != confirmation {
 		return ErrInvalidInput
 	}
-	hash, err := HashPassword(password)
-	if err != nil {
-		return fmt.Errorf("auth: hash replacement password: %w", err)
-	}
 	return s.config.PasswordResetTokens.Consume(ctx, token, s.config.Now(), func(callbackCtx context.Context, subject string) error {
+		hash, err := HashPassword(password)
+		if err != nil {
+			return fmt.Errorf("auth: hash replacement password: %w", err)
+		}
 		return s.config.Accounts.UpdatePasswordAndRevokeAuth(callbackCtx, subject, hash)
 	})
 }
@@ -547,6 +557,7 @@ func (s *Service) BeginProviderLogin(ctx context.Context, providerName, redirect
 		}
 	}
 	linkSubject := ""
+	var linkAuthVersion *uint64
 	if linkCurrentAccount {
 		registration = RegistrationAttempt{}
 		account, authenticated, err := s.CurrentBrowserAccount(ctx)
@@ -557,6 +568,8 @@ func (s *Service) BeginProviderLogin(ctx context.Context, providerName, redirect
 			return "", ErrInvalidCredentials
 		}
 		linkSubject = account.ID
+		version := account.AuthVersion
+		linkAuthVersion = &version
 	}
 	state, err := NewStateToken()
 	if err != nil {
@@ -574,7 +587,7 @@ func (s *Service) BeginProviderLogin(ctx context.Context, providerName, redirect
 	expires := started.Add(OAuthStateTTL)
 	pending := PendingOAuthState{
 		Provider: providerName, Nonce: nonce, Verifier: verifier, RedirectURL: redirectURL,
-		LinkSubject: linkSubject, Registration: registration, DesktopState: desktopState,
+		LinkSubject: linkSubject, LinkAuthVersion: linkAuthVersion, Registration: registration, DesktopState: desktopState,
 		BrowserSessionBindingDigest: browserBindingDigest, StartedAt: started, ExpiresAt: expires,
 	}
 	saveErr := s.config.OAuthStates.SaveOAuthState(ctx, TokenDigest(state), pending)
@@ -639,14 +652,20 @@ func (s *Service) CompleteProviderCallback(ctx context.Context, providerName, st
 		identity.EmailVerified = false
 	}
 	if pending.LinkSubject != "" {
-		account, findErr := s.config.Accounts.FindByID(ctx, pending.LinkSubject)
-		if findErr != nil {
-			return result, findErr
+		account, authenticated, sessionErr := s.CurrentBrowserAccount(ctx)
+		if sessionErr != nil {
+			return result, sessionErr
+		}
+		if !authenticated || pending.LinkAuthVersion == nil || account.ID != pending.LinkSubject || account.AuthVersion != *pending.LinkAuthVersion {
+			return result, ErrInvalidCredentials
+		}
+		if !identity.EmailVerified {
+			return result, ErrEmailNotVerified
 		}
 		if identity.Email == "" || !constantTimeEqual(normalizeEmail(account.Email), identity.Email) {
 			return result, ErrOAuthEmailMismatch
 		}
-		linkErr := s.config.Accounts.LinkProviderIdentity(ctx, account.ID, providerName, identity.Subject, identity.Email)
+		linkErr := s.linkProviderIdentityForSession(ctx, account, identity)
 		if linkErr != nil {
 			return result, fmt.Errorf("auth: link %s identity: %w", providerName, linkErr)
 		}
@@ -674,6 +693,9 @@ func (s *Service) CompleteProviderCallback(ctx context.Context, providerName, st
 	}
 	_, err = s.config.Accounts.FindByEmail(ctx, identity.Email)
 	if err == nil {
+		if !identity.EmailVerified {
+			return result, ErrEmailNotVerified
+		}
 		if s.config.PendingOAuthLinks == nil {
 			return result, ErrAccountLinkRequired
 		}
@@ -752,11 +774,25 @@ func (s *Service) LinkPendingProviderIdentity(ctx context.Context) error {
 		return ErrInvalidCredentials
 	}
 	return s.config.PendingOAuthLinks.ConsumePendingOAuthLink(ctx, s.config.Now(), func(callbackCtx context.Context, identity ProviderIdentity) error {
+		if !identity.EmailVerified {
+			return ErrEmailNotVerified
+		}
 		if identity.Email == "" || !constantTimeEqual(normalizeEmail(identity.Email), normalizeEmail(account.Email)) {
 			return ErrOAuthEmailMismatch
 		}
-		return s.config.Accounts.LinkProviderIdentity(callbackCtx, account.ID, identity.Provider, identity.Subject, identity.Email)
+		return s.linkProviderIdentityForSession(callbackCtx, account, identity)
 	})
+}
+
+func (s *Service) linkProviderIdentityForSession(ctx context.Context, account Account, identity ProviderIdentity) error {
+	linker, ok := s.config.Accounts.(AuthenticatedProviderIdentityLinker)
+	if !ok {
+		return ErrOAuthUnavailable
+	}
+	return linker.LinkProviderIdentityForSession(
+		ctx, account.ID, account.Email, account.AuthVersion,
+		identity.Provider, identity.Subject, identity.Email,
+	)
 }
 
 func (s *Service) enforceVerification(ctx context.Context, account Account) (Account, error) {
@@ -912,6 +948,16 @@ func (s *Service) ResolveDesktopBearer(ctx context.Context, token string) (Accou
 		return Account{}, false, err
 	}
 	return account, account.AuthVersion == bearer.AuthVersion && bearer.ExpiresAt.After(s.config.Now()), nil
+}
+
+// RevokeDesktopBearer invalidates an opaque desktop bearer immediately. Hosts
+// should call it during an authenticated desktop logout; invalid-format tokens
+// are treated as an idempotent no-op.
+func (s *Service) RevokeDesktopBearer(ctx context.Context, token string) (bool, error) {
+	if s.config.DesktopBearers == nil || !opaqueTokenPattern.MatchString(token) {
+		return false, nil
+	}
+	return s.config.DesktopBearers.RevokeDesktopBearer(ctx, TokenDigest(token), s.config.Now())
 }
 
 func validDesktopRedirectURI(value string) bool {

@@ -46,3 +46,17 @@ func TestMemoryLimiter_Allow(t *testing.T) {
 		t.Fatal("independent client key should be allowed")
 	}
 }
+
+func TestMemoryLimiter_BoundsDistinctCallerKeys(t *testing.T) {
+	limiter := ratelimit.NewMemoryLimiterWithMaxKeys(0, 1, 1)
+	ctx := context.Background()
+	if allowed, err := limiter.Allow(ctx, "stored-key"); err != nil || !allowed {
+		t.Fatalf("first stored key allowed=%v err=%v, want true and nil", allowed, err)
+	}
+	if allowed, err := limiter.Allow(ctx, "overflow-key"); err != nil || !allowed {
+		t.Fatalf("first overflow key allowed=%v err=%v, want shared overflow token", allowed, err)
+	}
+	if allowed, err := limiter.Allow(ctx, "another-overflow-key"); err != nil || allowed {
+		t.Fatalf("second overflow key allowed=%v err=%v, want shared bucket to reject", allowed, err)
+	}
+}

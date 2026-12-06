@@ -39,6 +39,13 @@ type RateLimitedRequestBoundary struct {
 	key        RateLimitKeyFunc
 }
 
+type rateLimitPreflightContextKey struct{}
+
+type rateLimitPreflight struct {
+	boundary  *RateLimitedRequestBoundary
+	operation BoundaryOperation
+}
+
 // NewRateLimitedRequestBoundary wraps next with a shared rate limit and optional
 // operation-specific overrides. The caller retains ownership of all supplied
 // limiters and the trusted caller-key derivation policy.
@@ -64,6 +71,31 @@ func NewRateLimitedRequestBoundary(next RequestBoundary, config RateLimitConfig)
 // AuthorizeAuthRequest rate-limits a caller before invoking the host's remaining
 // anti-abuse, CSRF, origin, and registration-policy checks.
 func (boundary *RateLimitedRequestBoundary) AuthorizeAuthRequest(ctx context.Context, operation BoundaryOperation, request *http.Request, turnstileToken string) error {
+	if boundary == nil {
+		return ErrRateLimiterUnavailable
+	}
+	if ctx != nil {
+		if marker, ok := ctx.Value(rateLimitPreflightContextKey{}).(rateLimitPreflight); ok && marker.boundary == boundary && marker.operation == operation {
+			return boundary.next.AuthorizeAuthRequest(ctx, operation, request, turnstileToken)
+		}
+	}
+	if err := boundary.allow(ctx, operation, request); err != nil {
+		return err
+	}
+	return boundary.next.AuthorizeAuthRequest(ctx, operation, request, turnstileToken)
+}
+
+// PreflightAuthRequest applies the configured rate limit before the HTTP layer
+// reads the body; a context marker prevents the later authorization call from
+// charging the same request twice.
+func (boundary *RateLimitedRequestBoundary) PreflightAuthRequest(ctx context.Context, operation BoundaryOperation, request *http.Request) (context.Context, error) {
+	if err := boundary.allow(ctx, operation, request); err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, rateLimitPreflightContextKey{}, rateLimitPreflight{boundary: boundary, operation: operation}), nil
+}
+
+func (boundary *RateLimitedRequestBoundary) allow(ctx context.Context, operation BoundaryOperation, request *http.Request) error {
 	if boundary == nil || boundary.next == nil || boundary.defaultRL == nil || boundary.key == nil {
 		return ErrRateLimiterUnavailable
 	}
@@ -88,7 +120,7 @@ func (boundary *RateLimitedRequestBoundary) AuthorizeAuthRequest(ctx context.Con
 	if !allowed {
 		return ErrRateLimited
 	}
-	return boundary.next.AuthorizeAuthRequest(ctx, operation, request, turnstileToken)
+	return nil
 }
 
 func validBoundaryOperation(operation BoundaryOperation) bool {

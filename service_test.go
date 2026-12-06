@@ -126,6 +126,30 @@ func (store *memoryAccounts) LinkProviderIdentity(_ context.Context, userID, pro
 	return nil
 }
 
+func (store *memoryAccounts) LinkProviderIdentityForSession(_ context.Context, userID, expectedEmail string, expectedAuthVersion uint64, provider, subject, emailAtLink string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	account, ok := store.byID[userID]
+	if !ok || account.AuthVersion != expectedAuthVersion || !strings.EqualFold(account.Email, expectedEmail) || !strings.EqualFold(account.Email, emailAtLink) {
+		return ErrInvalidCredentials
+	}
+	key := identityKey(provider, subject)
+	if existing, ok := store.identities[key]; ok && existing != userID {
+		return errors.New("provider identity already linked")
+	}
+	store.identities[key] = userID
+	return nil
+}
+
+type resetBeforeVersionedLink struct{ *memoryAccounts }
+
+func (store resetBeforeVersionedLink) LinkProviderIdentityForSession(ctx context.Context, userID, expectedEmail string, expectedAuthVersion uint64, provider, subject, emailAtLink string) error {
+	if err := store.UpdatePasswordAndRevokeAuth(ctx, userID, "new-password-hash"); err != nil {
+		return err
+	}
+	return store.memoryAccounts.LinkProviderIdentityForSession(ctx, userID, expectedEmail, expectedAuthVersion, provider, subject, emailAtLink)
+}
+
 func (store *memoryAccounts) seedPassword(t *testing.T, email, username string, verified bool) Account {
 	t.Helper()
 	hash, err := HashPassword(testPassword)
@@ -595,6 +619,17 @@ func TestVerificationModesPreserveImmediateSignupUnlessHostChoosesGate(t *testin
 	}
 }
 
+func TestAuthenticatePasswordUsesSameCredentialErrorForMissingAccount(t *testing.T) {
+	h := newServiceHarness(t, VerificationDisabled, nil)
+	h.accounts.seedPassword(t, "known@example.test", "known", true)
+
+	for _, identifier := range []string{"known@example.test", "unknown@example.test"} {
+		if _, err := h.service.AuthenticatePassword(context.Background(), identifier, "incorrect-password"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Errorf("AuthenticatePassword(%q) error = %v, want ErrInvalidCredentials", identifier, err)
+		}
+	}
+}
+
 func TestVerificationModeMustBeExplicit(t *testing.T) {
 	h := newServiceHarness(t, "", nil)
 	_, err := h.service.RegisterPassword(context.Background(), RegistrationAttempt{Email: "a@example.test"}, testPassword, testPassword)
@@ -801,7 +836,7 @@ func TestAppleMissingEmailRequiresExistingProviderLink(t *testing.T) {
 }
 
 func TestFacebookEmailConflictStillRequiresExplicitAuthenticatedLink(t *testing.T) {
-	provider := &fakeProvider{name: "facebook", identity: ProviderIdentity{Provider: "facebook", Subject: "meta-conflict", Email: "existing@example.test"}}
+	provider := &fakeProvider{name: "facebook", identity: ProviderIdentity{Provider: "facebook", Subject: "meta-conflict", Email: "existing@example.test", EmailVerified: true}}
 	h := newServiceHarness(t, VerificationDisabled, provider)
 	existing := h.accounts.seedPassword(t, "existing@example.test", "existing", true)
 	redirect := "https://nexss.example.test/auth/oauth/facebook/callback"
@@ -825,6 +860,58 @@ func TestFacebookEmailConflictStillRequiresExplicitAuthenticatedLink(t *testing.
 	linked, err := h.accounts.FindByProviderIdentity(context.Background(), "facebook", "meta-conflict")
 	if err != nil || linked.ID != existing.ID {
 		t.Fatalf("linked account=%+v err=%v", linked, err)
+	}
+}
+
+func TestUnverifiedProviderEmailCannotBeLinkedToExistingAccount(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		linkCurrent   bool
+		injectPending bool
+	}{
+		{name: "authenticated link initiation", linkCurrent: true},
+		{name: "email conflict pending link"},
+		{name: "pending store contains unverified identity", injectPending: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := &fakeProvider{identity: ProviderIdentity{Provider: "google", Subject: "unverified-subject", Email: "existing@example.test"}}
+			h := newServiceHarness(t, VerificationDisabled, provider)
+			existing := h.accounts.seedPassword(t, "existing@example.test", "existing", true)
+			if test.linkCurrent || test.injectPending {
+				if err := h.service.StartBrowserSession(context.Background(), existing); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if test.injectPending {
+				if err := h.pendingLinks.SavePendingOAuthLink(context.Background(), provider.identity, h.now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.service.LinkPendingProviderIdentity(context.Background()); !errors.Is(err, ErrEmailNotVerified) {
+					t.Fatalf("pending link error = %v, want ErrEmailNotVerified", err)
+				}
+			} else {
+				redirect := "https://nexss.example.test/auth/oauth/google/callback"
+				authorizationURL, err := h.service.BeginProviderLogin(oauthTestContext(), "google", redirect, test.linkCurrent, RegistrationAttempt{}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				parsed, err := url.Parse(authorizationURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.service.CompleteProviderCallback(oauthTestContext(), "google", parsed.Query().Get("state"), "code"); !errors.Is(err, ErrEmailNotVerified) {
+					t.Fatalf("provider callback error = %v, want ErrEmailNotVerified", err)
+				}
+			}
+
+			if _, err := h.accounts.FindByProviderIdentity(context.Background(), "google", provider.identity.Subject); !errors.Is(err, ErrAccountNotFound) {
+				t.Fatalf("unverified provider identity was linked: account lookup error = %v", err)
+			}
+			if !test.linkCurrent && !test.injectPending && h.pendingLinks.exists {
+				t.Fatal("unverified provider identity was saved as a pending link")
+			}
+		})
 	}
 }
 
@@ -870,6 +957,87 @@ func TestOAuthLinkingRequiresMatchingVerifiedEmail(t *testing.T) {
 	parsed, _ := url.Parse(begin)
 	if _, err := h.service.CompleteProviderLogin(oauthTestContext(), "google", parsed.Query().Get("state"), "code"); !errors.Is(err, ErrOAuthEmailMismatch) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOAuthLinkCallbackRequiresOriginalSessionAuthorization(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		revoke func(*serviceHarness, Account) error
+	}{
+		{
+			name: "logout",
+			revoke: func(h *serviceHarness, _ Account) error {
+				return h.service.EndBrowserSession(context.Background())
+			},
+		},
+		{
+			name: "password reset changes authorization version",
+			revoke: func(h *serviceHarness, account Account) error {
+				return h.accounts.UpdatePasswordAndRevokeAuth(context.Background(), account.ID, account.PasswordHash)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := &fakeProvider{identity: ProviderIdentity{
+				Provider: "google", Subject: "stale-link-subject", Email: "owner@example.test", EmailVerified: true,
+			}}
+			h := newServiceHarness(t, VerificationDisabled, provider)
+			account := h.accounts.seedPassword(t, "owner@example.test", "owner", true)
+			if err := h.service.StartBrowserSession(context.Background(), account); err != nil {
+				t.Fatal(err)
+			}
+			authorizationURL, err := h.service.BeginProviderLogin(
+				oauthTestContext(), "google", "https://nexss.example.test/auth/oauth/google/callback", true, RegistrationAttempt{}, "",
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := url.Parse(authorizationURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := test.revoke(h, account); err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := h.service.CompleteProviderCallback(oauthTestContext(), "google", parsed.Query().Get("state"), "code")
+			if !errors.Is(err, ErrInvalidCredentials) || result.Account.ID != "" {
+				t.Fatalf("stale callback result=%+v error=%v, want invalid credentials and no account", result, err)
+			}
+			if _, err := h.accounts.FindByProviderIdentity(context.Background(), "google", provider.identity.Subject); !errors.Is(err, ErrAccountNotFound) {
+				t.Fatalf("stale OAuth callback linked provider identity: lookup error=%v", err)
+			}
+		})
+	}
+}
+
+func TestOAuthLinkCallbackRejectsPasswordResetRacingConditionalLink(t *testing.T) {
+	provider := &fakeProvider{identity: ProviderIdentity{
+		Provider: "google", Subject: "raced-link-subject", Email: "owner@example.test", EmailVerified: true,
+	}}
+	h := newServiceHarness(t, VerificationDisabled, provider)
+	account := h.accounts.seedPassword(t, "owner@example.test", "owner", true)
+	if err := h.service.StartBrowserSession(context.Background(), account); err != nil {
+		t.Fatal(err)
+	}
+	authorizationURL, err := h.service.BeginProviderLogin(
+		oauthTestContext(), "google", "https://nexss.example.test/auth/oauth/google/callback", true, RegistrationAttempt{}, "",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(authorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.service.config.Accounts = resetBeforeVersionedLink{h.accounts}
+	_, err = h.service.CompleteProviderCallback(oauthTestContext(), "google", parsed.Query().Get("state"), "code")
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("callback error = %v, want ErrInvalidCredentials after racing reset", err)
+	}
+	if _, err := h.accounts.FindByProviderIdentity(context.Background(), "google", provider.identity.Subject); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("racing OAuth callback linked provider identity: lookup error=%v", err)
 	}
 }
 
@@ -927,6 +1095,16 @@ func TestDesktopPKCEHandoffIssuesBearerSeparateFromBrowserSession(t *testing.T) 
 	resolved, ok, err := h.service.ResolveDesktopBearer(context.Background(), token)
 	if err != nil || !ok || resolved.ID != account.ID {
 		t.Fatalf("resolve bearer: account=%+v ok=%v err=%v", resolved, ok, err)
+	}
+	revoked, err := h.service.RevokeDesktopBearer(context.Background(), token)
+	if err != nil || !revoked {
+		t.Fatalf("revoke desktop bearer = (%v, %v), want (true, nil)", revoked, err)
+	}
+	if _, ok, err := h.service.ResolveDesktopBearer(context.Background(), token); err != nil || ok {
+		t.Fatalf("revoked desktop bearer resolved: ok=%v err=%v", ok, err)
+	}
+	if revoked, err := h.service.RevokeDesktopBearer(context.Background(), token); err != nil || revoked {
+		t.Fatalf("repeat desktop bearer revocation = (%v, %v), want (false, nil)", revoked, err)
 	}
 	session, active, err := h.sessions.CurrentBrowserSession(context.Background())
 	if err != nil || !active || session.Subject != account.ID {
