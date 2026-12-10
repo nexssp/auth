@@ -18,6 +18,8 @@
 
 The host must supply account persistence and transaction guarantees; registration and email-verification policy; email templates and canonical links; session and cookie issuance; CSRF/origin checks; trusted request identity; rate-limit thresholds and trusted caller-key derivation (the package provides a reusable rate-limited `RequestBoundary` decorator); OAuth provider configuration and fixed callback URLs; and application authorization. The library does not grant tenant, workspace, project, or resource permissions. Hosts must authorize each such access from trusted server-side identity and policy. See [host integration](HOST_INTEGRATION.md).
 
+For password or provider account creation, host policies must enforce email/username uniqueness atomically and wrap `auth.ErrAccountAlreadyExists` for a uniqueness conflict. The service preserves that result through `errors.Is`; both the direct HTTP handler and Flow lifecycle action map it to a generic conflict response without echoing the submitted identity or host/database error. A conflict status still reveals that registration conflicted, so deployments that prohibit account enumeration should normalize the status and response at their public HTTP boundary.
+
 For public browser-facing auth, use the Turnstile-protected constructor and configure a server-side verifier. `NewHTTPHandler` and the Flow bundle's lower-level boundary constructors remain available when the host intentionally supplies an equivalent anti-abuse check itself; omitting both is not a secure public deployment.
 
 ## Cloudflare Turnstile setup

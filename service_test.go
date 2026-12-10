@@ -65,8 +65,8 @@ func (store *memoryAccounts) CreatePasswordAccount(_ context.Context, input NewP
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	for _, account := range store.byID {
-		if strings.EqualFold(account.Email, input.Email) {
-			return Account{}, errors.New("duplicate email")
+		if strings.EqualFold(account.Email, input.Email) || strings.EqualFold(account.Username, input.Username) {
+			return Account{}, ErrAccountAlreadyExists
 		}
 	}
 	store.next++
@@ -647,6 +647,20 @@ func TestHostRegistrationPolicyCanDenyBeforeAccountCreation(t *testing.T) {
 	}
 	if len(h.accounts.byID) != 0 {
 		t.Fatal("account created despite host policy denial")
+	}
+}
+
+func TestRegisterPasswordPreservesDuplicateAccountCause(t *testing.T) {
+	h := newServiceHarness(t, VerificationDisabled, nil)
+	h.policy.registrationErr = fmt.Errorf("unique constraint: %w", ErrAccountAlreadyExists)
+	_, err := h.service.RegisterPassword(context.Background(), RegistrationAttempt{
+		Email: "existing@example.test", Username: "existing",
+	}, testPassword, testPassword)
+	if !errors.Is(err, ErrAccountAlreadyExists) {
+		t.Fatalf("registration error = %v, want ErrAccountAlreadyExists", err)
+	}
+	if len(h.accounts.byID) != 0 {
+		t.Fatal("duplicate registration created an account")
 	}
 }
 
@@ -1372,6 +1386,26 @@ func TestHTTPRegisterReportsPostCommitVerificationDeliveryFailureWithoutSuggesti
 	}
 	if len(boundary.calls) != 1 || boundary.calls[0] != BoundaryRegister {
 		t.Fatalf("boundary calls=%v", boundary.calls)
+	}
+}
+
+func TestHTTPRegisterMapsDuplicateAccountToGenericConflict(t *testing.T) {
+	h := newServiceHarness(t, VerificationDisabled, nil)
+	h.policy.registrationErr = fmt.Errorf("unique constraint for private@example.test: %w", ErrAccountAlreadyExists)
+	handler, err := NewHTTPHandler(HTTPConfig{Service: h.service, Boundary: &fakeBoundary{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"email":"private@example.test","username":"private-user","password":"` + testPassword + `","confirmation":"` + testPassword + `","terms_accepted":true}`
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/auth/register", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("status=%d, want %d: %s", response.Code, http.StatusConflict, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "Registration could not be completed.") || strings.Contains(response.Body.String(), "private@example.test") || strings.Contains(response.Body.String(), "unique constraint") {
+		t.Fatalf("duplicate response was not generic: %s", response.Body.String())
 	}
 }
 

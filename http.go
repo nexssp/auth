@@ -561,6 +561,8 @@ func (handler *HTTPHandler) writeServiceError(w http.ResponseWriter, err error) 
 		appErr = xerr.Unauthorized("Invalid email or password.", err)
 	case errors.Is(err, ErrEmailNotVerified):
 		appErr = xerr.Forbidden("Verify your email before signing in.", err)
+	case errors.Is(err, ErrAccountAlreadyExists):
+		appErr = xerr.Conflict("Registration could not be completed.")
 	case errors.Is(err, ErrAccountLinkRequired):
 		appErr = xerr.Conflict("Sign in to the existing account, then link this provider.", err)
 	case errors.Is(err, ErrInvalidDesktopAuth), errors.Is(err, ErrInvalidOneTimeToken), errors.Is(err, ErrInvalidOAuthResponse):

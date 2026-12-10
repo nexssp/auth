@@ -246,6 +246,10 @@ func safeServiceError(err error) error {
 		return xerr.Unauthorized("Invalid credentials")
 	case errors.Is(err, auth.ErrEmailNotVerified):
 		return xerr.Forbidden("Email verification is required")
+	case errors.Is(err, auth.ErrAccountAlreadyExists):
+		// Keep the host's uniqueness cause and submitted identity out of the
+		// public response. The conflict status still signals a registration conflict.
+		return xerr.Conflict("Registration could not be completed.")
 	case errors.Is(err, auth.ErrInvalidInput), errors.Is(err, auth.ErrInvalidOneTimeToken), errors.Is(err, auth.ErrInvalidDesktopAuth):
 		return xerr.BadRequest("Invalid authentication input")
 	case errors.Is(err, auth.ErrPasswordResetUnavailable), errors.Is(err, auth.ErrVerificationUnavailable), errors.Is(err, auth.ErrVerificationModeUnset):

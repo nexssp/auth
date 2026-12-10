@@ -25,6 +25,7 @@ const (
 
 var (
 	ErrAccountNotFound          = errors.New("account not found")
+	ErrAccountAlreadyExists     = errors.New("account already exists")
 	ErrInvalidCredentials       = errors.New("invalid email or password")
 	ErrEmailNotVerified         = errors.New("email verification is required")
 	ErrInvalidInput             = errors.New("invalid authentication input")
@@ -104,8 +105,11 @@ type RegistrationAttempt struct {
 // provider-backed account creation. CreatePasswordAccount must perform all
 // eligibility/invite/first-admin/terms checks and persist the account in one
 // host transaction. ProvisionProviderAccount must apply those same rules and
-// create the account plus linked identity atomically. It must not mark an
-// unverified provider email verified unless the host independently verified it.
+// create the account plus linked identity atomically. Both methods must wrap
+// ErrAccountAlreadyExists for an email or username uniqueness conflict; other
+// storage or policy failures must remain distinguishable. Neither method may
+// mark an unverified provider email verified unless the host independently
+// verified it.
 type HostPolicy interface {
 	EmailVerificationMode(ctx context.Context) (EmailVerificationMode, error)
 	CreatePasswordAccount(ctx context.Context, attempt RegistrationAttempt, account NewPasswordAccount) (Account, error)
@@ -725,7 +729,7 @@ func (s *Service) CompleteProviderCallback(ctx context.Context, providerName, st
 	registration.Username = ""
 	account, err = s.config.Policy.ProvisionProviderAccount(ctx, identity, registration)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("auth: host provider registration: %w", err)
 	}
 	if !account.EmailVerified && mode != VerificationDisabled {
 		if sendErr := s.sendVerification(ctx, account); sendErr != nil {

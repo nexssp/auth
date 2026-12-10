@@ -207,7 +207,7 @@ func (store *memoryAccounts) create(input auth.NewPasswordAccount) (auth.Account
 		return auth.Account{}, auth.ErrInvalidInput
 	}
 	if store.byEmail[email] != "" || store.byUsername[username] != "" {
-		return auth.Account{}, errors.New("demo account already exists")
+		return auth.Account{}, auth.ErrAccountAlreadyExists
 	}
 	store.nextID++
 	id := strconv.FormatUint(store.nextID, 10)
