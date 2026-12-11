@@ -16,7 +16,6 @@ import (
 	"github.com/nexssp/flow/native"
 	"github.com/nexssp/flow/runner"
 	"github.com/nexssp/kernel/action"
-	"github.com/nexssp/kernel/xctx"
 	transporthttp "github.com/nexssp/transport/thttp"
 	thttpflow "github.com/nexssp/transport/thttp/nexssflow"
 
@@ -28,15 +27,7 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 	bundle.Alias = "auth"
 
 	sessions := &transportBrowserSessions{cookie: "transport-session"}
-	service, accounts := newTransportFlowTestService(t, sessions)
-	passwordHash, err := auth.HashPassword("transport-test-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	accounts.put(auth.Account{
-		ID: "transport-account", Email: "transport@example.test", Username: "transport-user",
-		PasswordHash: passwordHash, EmailVerified: true,
-	})
+	service, _ := newTransportFlowTestService(t, sessions)
 	boundary := &transportFlowBoundary{}
 	requestBoundary := &transportRequestBoundary{}
 	httpHandler, err := auth.NewHTTPHandler(auth.HTTPConfig{Service: service, Boundary: requestBoundary})
@@ -57,29 +48,11 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 	address := reserveAndReleaseTransportAddress(t)
 	source := "@include auth:nflows/auth.nflow AS auth_api\nthttp.listen"
 
-	middleware := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			ctx := auth.WithHTTPExchange(request.Context(), request, writer)
-			session, authenticated, err := sessions.CurrentBrowserSession(ctx)
-			if err != nil {
-				http.Error(writer, "session lookup failed", http.StatusInternalServerError)
-				return
-			}
-			ctx, err = WithRuntimeDependencies(ctx, service, boundary)
-			if err != nil {
-				http.Error(writer, "auth runtime unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			if authenticated {
-				ctx = xctx.WithUserID(ctx, session.Subject)
-			}
-			next.ServeHTTP(writer, request.WithContext(ctx))
-		})
+	listenerCtx, err := WithRuntimeDependencies(context.Background(), service, boundary)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	listenerCtx := thttpflow.WithRuntimeConfig(context.Background(), thttpflow.RuntimeConfig{
-		Addr: address, Middlewares: []func(http.Handler) http.Handler{middleware},
-	})
+	listenerCtx = thttpflow.WithRuntimeConfig(listenerCtx, thttpflow.RuntimeConfig{Addr: address})
 	ctx, cancel := context.WithCancel(listenerCtx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -118,12 +91,31 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 		t.Fatal("standard Transport listener did not become ready")
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/auth/login", strings.NewReader(`{"credentials":{"identifier":"transport@example.test","password":"transport-test-password"}}`))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/auth/register", strings.NewReader(`{"credentials":{"email":"transport@example.test","username":"transport-user","password":"transport-test-password","confirmation":"transport-test-password","terms_accepted":false,"turnstile_token":"integration-test-token"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registration map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&registration); err != nil {
+		response.Body.Close()
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK || registration["request_accepted"] != true {
+		t.Fatalf("standard Transport registration status=%d body=%#v", response.StatusCode, registration)
+	}
+
+	request, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/auth/login", strings.NewReader(`{"credentials":{"identifier":"transport@example.test","password":"transport-test-password","turnstile_token":"integration-test-token"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err = client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +148,7 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 		t.Fatal(err)
 	}
 	response.Body.Close()
-	if response.StatusCode != http.StatusOK || session["account_id"] != "transport-account" {
+	if response.StatusCode != http.StatusOK || session["account_id"] != "account-flow-test" {
 		t.Fatalf("cookie-backed session route status=%d body=%#v", response.StatusCode, session)
 	}
 
@@ -179,7 +171,7 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 		t.Fatalf("host BrowserSessionHost did not clear its cookie on the real response: %#v", cleared)
 	}
 
-	if got, want := boundary.snapshot(), []string{"POST /auth/login", "POST /auth/logout"}; fmt.Sprint(got) != fmt.Sprint(want) {
+	if got, want := boundary.snapshot(), []string{"POST /auth/register", "POST /auth/login", "POST /auth/logout"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("Flow action boundary calls=%v, want %v", got, want)
 	}
 
@@ -207,6 +199,30 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("standard Transport listener did not stop after context cancellation")
+	}
+}
+
+func TestAuthRuntimeValidationPrecedesListenerBinding(t *testing.T) {
+	bundle := Bundle(nil)
+	bundle.Alias = "auth"
+	config, err := runner.BuildConfig(append(native.Bundles(), bundle, thttpflow.Bundle(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reserveAndReleaseTransportAddress(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = thttpflow.WithRuntimeConfig(ctx, thttpflow.RuntimeConfig{Addr: address})
+	_, err = runner.Execute(ctx, config, "@include auth:nflows/auth.nflow AS auth_api\nthttp.listen", "auth_startup_validation_test.nflow", nil)
+	if err == nil || !strings.Contains(err.Error(), "attach host Auth runtime dependencies") {
+		t.Fatalf("runner startup without Auth dependencies error = %v", err)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
+	if err != nil {
+		t.Fatalf("listener bound before Auth startup validation failed: %v", err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

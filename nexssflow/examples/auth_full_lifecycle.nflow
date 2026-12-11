@@ -4,7 +4,7 @@
 # trusted execution. The boundary enforces caller, CSRF/origin, rate-limit, and
 # anti-abuse policy. This does not replace HTTP routes; OAuth and desktop remain
 # at the guarded HTTP/Transport boundary.
-# Load database, session-cookie, mail, OAuth, and Turnstile settings from the host
+# Load database, session-cookie, mail, and Turnstile settings from the host
 # environment/secret manager before starting a public Flow runner. Wrap the host
 # ActionBoundary with NewTurnstileActionBoundary and DefaultTurnstileOperations.
 # This Flow package reads no environment settings and never verifies tokens itself.
@@ -13,92 +13,95 @@
 @description "Route protected runtime credentials through validated auth pipelines"
 
 # The outer credentials key is intentionally redacted as a whole in Flow traces.
-@schema AuthDispatchRequest {
-  Operation   string         `json:"operation" validate:"required,oneof=register login logout password_forgot password_reset email_verify email_resend current_session"`
-  Credentials map[string]any `json:"credentials" validate:"required"`
+@schema auth_dispatch_request {
+  operation! string
+  credentials! map[string]any
 }
 
-@schema RegisterCredentials {
-  Email          string `json:"email" validate:"required,email"`
-  Username       string `json:"username" validate:"required"`
-  Password       string `json:"password" validate:"required"`
-  Confirmation   string `json:"confirmation" validate:"required"`
-  InviteCode     string `json:"invite_code"`
-  TermsAccepted  bool   `json:"terms_accepted"`
-  TurnstileToken string `json:"turnstile_token"`
+@schema register_credentials {
+  email! string `validate:"email"`
+  username! string
+  password! string
+  confirmation! string
+  invite_code string
+  terms_accepted! bool
+  turnstile_token! string
 }
-@schema RegisterRequest {
-  Credentials RegisterCredentials `json:"credentials" validate:"required"`
+@schema register_request {
+  credentials! register_credentials
 }
-@schema LoginCredentials {
-  Identifier     string `json:"identifier" validate:"required"`
-  Password       string `json:"password" validate:"required"`
-  TurnstileToken string `json:"turnstile_token"`
-}
-@schema LoginRequest {
-  Credentials LoginCredentials `json:"credentials" validate:"required"`
-}
-@schema PasswordForgotCredentials {
-  Email          string `json:"email" validate:"required,email"`
-  TurnstileToken string `json:"turnstile_token"`
-}
-@schema PasswordForgotRequest {
-  Credentials PasswordForgotCredentials `json:"credentials" validate:"required"`
-}
-@schema PasswordResetCredentials {
-	Token          string `json:"token" validate:"required"`
-	Password       string `json:"password" validate:"required"`
-	Confirmation   string `json:"confirmation" validate:"required"`
-	TurnstileToken string `json:"turnstile_token"`
-}
-@schema PasswordResetRequest {
-  Credentials PasswordResetCredentials `json:"credentials" validate:"required"`
-}
-@schema EmailVerifyCredentials {
-  Token          string `json:"token" validate:"required"`
-  TurnstileToken string `json:"turnstile_token"`
-}
-@schema EmailVerifyRequest {
-  Credentials EmailVerifyCredentials `json:"credentials" validate:"required"`
-}
-@schema EmailResendCredentials {
-  Email          string `json:"email" validate:"required,email"`
-  TurnstileToken string `json:"turnstile_token"`
-}
-@schema EmailResendRequest {
-  Credentials EmailResendCredentials `json:"credentials" validate:"required"`
+@schema register_response {
+  request_accepted! bool
+  message! string
 }
 
-@schema RegisterResponse {
-  Registered        bool   `json:"registered"`
-  Authenticated     bool   `json:"authenticated"`
-  EmailVerification string `json:"email_verification" validate:"required"`
-  Message           string `json:"message"`
+@schema login_credentials {
+  identifier! string
+  password! string
+  turnstile_token! string
 }
-@schema LoginResponse {
-  Authenticated  bool   `json:"authenticated"`
-  CredentialType string `json:"credential_type" validate:"required"`
+@schema login_request {
+  credentials! login_credentials
 }
-@schema LogoutResponse {
-  Authenticated bool `json:"authenticated"`
+@schema login_response {
+  authenticated! bool
+  credential_type! string
 }
-@schema MessageResponse {
-  Message string `json:"message" validate:"required"`
+
+@schema password_forgot_credentials {
+  email! string `validate:"email"`
+  turnstile_token! string
 }
-@schema PasswordResetResponse {
-  PasswordChanged bool `json:"password_changed"`
+@schema password_forgot_request {
+  credentials! password_forgot_credentials
 }
-@schema EmailVerifyResponse {
-  EmailVerified bool `json:"email_verified"`
+@schema message_response {
+  message! string
 }
-@schema CurrentSessionResponse {
-  AccountID     string `json:"account_id" validate:"required"`
-  EmailVerified bool   `json:"email_verified"`
+
+@schema password_reset_credentials {
+  token! string
+  password! string
+  confirmation! string
+  turnstile_token! string
+}
+@schema password_reset_request {
+  credentials! password_reset_credentials
+}
+@schema password_reset_response {
+  password_changed! bool
+}
+
+@schema email_verify_credentials {
+  token! string
+  turnstile_token! string
+}
+@schema email_verify_request {
+  credentials! email_verify_credentials
+}
+@schema email_verify_response {
+  email_verified! bool
+}
+
+@schema email_resend_credentials {
+  email! string `validate:"email"`
+  turnstile_token! string
+}
+@schema email_resend_request {
+  credentials! email_resend_credentials
+}
+
+@schema logout_response {
+  authenticated! bool
+}
+@schema current_session_response {
+  account_id! string
+  email_verified! bool
 }
 
 @pipeline auth_register
-  :request-schema=!RegisterRequest
-  :response-schema=!RegisterResponse
+  :request-schema=!register_request
+  :response-schema=!register_response
   auth.register(
     email: .credentials.email,
     username: .credentials.username,
@@ -110,8 +113,8 @@
   )
 @end
 @pipeline auth_login
-  :request-schema=!LoginRequest
-  :response-schema=!LoginResponse
+  :request-schema=!login_request
+  :response-schema=!login_response
   auth.login(
     identifier: .credentials.identifier,
     password: .credentials.password,
@@ -119,20 +122,20 @@
   )
 @end
 @pipeline auth_logout
-  :response-schema=!LogoutResponse
+  :response-schema=!logout_response
   auth.logout()
 @end
 @pipeline auth_password_forgot
-  :request-schema=!PasswordForgotRequest
-  :response-schema=!MessageResponse
+  :request-schema=!password_forgot_request
+  :response-schema=!message_response
   auth.password_forgot(
     email: .credentials.email,
     turnstile_token: .credentials.turnstile_token
   )
 @end
 @pipeline auth_password_reset
-  :request-schema=!PasswordResetRequest
-  :response-schema=!PasswordResetResponse
+  :request-schema=!password_reset_request
+  :response-schema=!password_reset_response
   auth.password_reset(
     token: .credentials.token,
     password: .credentials.password,
@@ -141,28 +144,28 @@
   )
 @end
 @pipeline auth_email_verify
-  :request-schema=!EmailVerifyRequest
-  :response-schema=!EmailVerifyResponse
+  :request-schema=!email_verify_request
+  :response-schema=!email_verify_response
   auth.email_verify(
     token: .credentials.token,
     turnstile_token: .credentials.turnstile_token
   )
 @end
 @pipeline auth_email_resend
-  :request-schema=!EmailResendRequest
-  :response-schema=!MessageResponse
+  :request-schema=!email_resend_request
+  :response-schema=!message_response
   auth.email_resend(
     email: .credentials.email,
     turnstile_token: .credentials.turnstile_token
   )
 @end
 @pipeline auth_current_session
-  :response-schema=!CurrentSessionResponse
+  :response-schema=!current_session_response
   auth.current_session()
 @end
 
 @pipeline auth_api
-  :request-schema=!AuthDispatchRequest
+  :request-schema=!auth_dispatch_request
   match (.operation) {
     "register"
       -> pipeline.auth_register(credentials: .credentials),

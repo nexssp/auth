@@ -1,0 +1,108 @@
+@nflow_version ">=0.121.0"
+@description "Local Auth development server with SQLite, in-memory sessions, and Mailpit-compatible SMTP"
+
+@require ../.. as auth {
+  store: "sqlite"
+  sqlite_path: "/tmp/nexss-auth-dev.sqlite3"
+  sessions: "memory"
+  policy: "local"
+  mailer: "smtp"
+  delivery: "smtp"
+  public_origin: "http://127.0.0.1:18080"
+  verification_mode: "disabled"
+  registration_enabled: true
+  terms_required: false
+  allow_insecure_cookies: true
+  session_cookie_name: "nflow_session"
+  csrf_cookie_name: "nflow_csrf"
+  session_absolute_lifetime: "24h"
+  session_idle_lifetime: "12h"
+  smtp_host: "127.0.0.1"
+  smtp_port: 1025
+  smtp_from: "nflow-dev@localhost"
+  smtp_tls_mode: "plain"
+  request_limit_rps: 1
+  request_limit_burst: 5
+  target_limit_rps: 0.1
+  target_limit_burst: 3
+}
+
+@require ../../../nexssp-transport/thttp/nexssflow as thttp {
+  addr: "127.0.0.1:18080"
+  loopback_only: true
+  security_headers: true
+  middleware_providers: "nexss-auth"
+}
+
+@schema auth_register_credentials {
+  email! string
+  username! string
+  password! string
+  confirmation! string
+  invite_code string
+  terms_accepted! bool
+  turnstile_token! string
+}
+@schema auth_register_request {
+  credentials! auth_register_credentials
+}
+@schema auth_register_response {
+  request_accepted! bool
+  message! string
+}
+
+@schema auth_login_credentials {
+  identifier! string
+  password! string
+  turnstile_token! string
+}
+@schema auth_login_request {
+  credentials! auth_login_credentials
+}
+@schema auth_login_response {
+  authenticated! bool
+  credential_type! string
+}
+
+@schema auth_logout_response {
+  authenticated! bool
+}
+@schema auth_current_session_response {
+  account_id! string
+  email_verified! bool
+}
+
+@pipeline auth_current_session
+  :route="GET /auth/session"
+  :response-schema=!auth_current_session_response
+  auth.current_session()
+@end
+
+@pipeline auth_register(request: !auth_register_request): !auth_register_response
+  :route="POST /auth/register"
+  auth.register(
+    email: request.credentials.email,
+    username: request.credentials.username,
+    password: request.credentials.password,
+    confirmation: request.credentials.confirmation,
+    invite_code: request.credentials.invite_code,
+    terms_accepted: request.credentials.terms_accepted,
+    turnstile_token: request.credentials.turnstile_token
+  )
+@end
+
+@pipeline auth_login(request: !auth_login_request): !auth_login_response
+  :route="POST /auth/login"
+  auth.login(
+    identifier: request.credentials.identifier,
+    password: request.credentials.password,
+    turnstile_token: request.credentials.turnstile_token
+  )
+@end
+
+@pipeline auth_logout(): !auth_logout_response
+  :route="POST /auth/logout"
+  auth.logout()
+@end
+
+thttp.listen

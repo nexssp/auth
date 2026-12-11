@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"github.com/nexssp/flow/runner"
 	"github.com/nexssp/kernel/action"
 	"github.com/nexssp/kernel/xctx"
+	"github.com/nexssp/transport"
 
 	"github.com/nexssp/auth"
 )
@@ -63,6 +66,55 @@ func TestBundleFactoryFailsClosedWithoutHostRuntimeDependencies(t *testing.T) {
 	}
 }
 
+func TestAuthBridgesAllowUnrelatedNonHTTPPipelines(t *testing.T) {
+	bridges := []struct {
+		name string
+		wrap func(map[string]any, action.AnyAction) (action.AnyAction, error)
+	}{
+		{name: "HTTP exchange", wrap: bridgeHTTPExchange},
+		{name: "Auth runtime", wrap: bridgeAuthRuntimePipeline},
+	}
+	for _, bridge := range bridges {
+		t.Run(bridge.name, func(t *testing.T) {
+			inner := action.New("test.unrelated", func(_ context.Context, request string) (string, error) {
+				return request, nil
+			}).Build()
+			wrapped, err := bridge.wrap(nil, inner)
+			if err != nil {
+				t.Fatalf("wrap pipeline: %v", err)
+			}
+			result, err := action.InvokeAny(context.Background(), wrapped, "ordinary flow input")
+			if err != nil {
+				t.Fatalf("invoke unrelated pipeline: %v", err)
+			}
+			if result != "ordinary flow input" {
+				t.Fatalf("pipeline result = %#v", result)
+			}
+		})
+	}
+}
+
+func TestAuthBundleAllowsUnrelatedFlowWithoutRuntimeDependencies(t *testing.T) {
+	unrelated := action.New("test.unrelated", func(_ context.Context, request map[string]any) (string, error) {
+		value, _ := request["value"].(string)
+		return value, nil
+	}).Build()
+	config, err := runner.BuildConfig(append(native.Bundles(), Bundle(nil), compiler.Bundle{
+		ID:        "test_unrelated_flow",
+		Libraries: []action.Library{{Name: "test", Actions: []action.AnyAction{unrelated}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution, err := runner.Execute(context.Background(), config, "test.unrelated", "unrelated.nflow", map[string]any{"value": "ordinary flow input"})
+	if err != nil {
+		t.Fatalf("execute unrelated Flow without Auth dependencies: %v", err)
+	}
+	if execution.Output != "ordinary flow input" {
+		t.Fatalf("unrelated Flow output = %#v", execution.Output)
+	}
+}
+
 func TestSingleFileRequireExampleRunsThroughBundleFactory(t *testing.T) {
 	service, store, _, _, _ := newFlowTestService(t, auth.VerificationDisabled)
 	passwordHash, err := auth.HashPassword("single-file-example-password")
@@ -77,6 +129,7 @@ func TestSingleFileRequireExampleRunsThroughBundleFactory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx = flowTestHTTPContext(ctx)
 	bundle := Bundle(nil)
 	config := buildFlowConfig(t, bundle)
 	source, err := fs.ReadFile(bundle.Fixtures, "examples/auth_full_lifecycle.nflow")
@@ -107,6 +160,7 @@ func TestAuthPipelineRejectsInvalidEmailBeforeCallingBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx = flowTestHTTPContext(ctx)
 	bundle := Bundle(nil)
 	config := buildFlowConfig(t, bundle)
 	source, err := fs.ReadFile(bundle.Fixtures, "examples/auth_full_lifecycle.nflow")
@@ -159,6 +213,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx = flowTestHTTPContext(ctx)
 	const password = "flow-test-password-not-for-production"
 	registerInput := map[string]any{
 		"email": "flow-user@example.test", "username": "flow-user",
@@ -169,7 +224,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	register := executeLifecycle(ctx, t, config, "register", registerInput)
 	var registered registerResponse
 	decodeOutput(t, register.Output, &registered)
-	if !registered.Registered || !registered.Authenticated || registered.EmailVerification != auth.VerificationOptional {
+	if !registered.RequestAccepted || registered.Message != acceptedRegistrationResponse().Message {
 		t.Fatalf("register output = %#v", registered)
 	}
 	assertOutputOmits(t, register.Output, password, "flow-user@example.test", "flow-test-invite", "flow-test-turnstile")
@@ -183,8 +238,8 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	if attempt.Email != "flow-user@example.test" || attempt.InviteCode != "flow-test-invite" || !attempt.TermsAccepted {
 		t.Fatalf("registration policy did not receive host-owned fields: %#v", attempt)
 	}
-	if _, active, err := sessions.CurrentBrowserSession(ctx); err != nil || !active {
-		t.Fatal("optional-verification registration did not establish a host session")
+	if _, active, err := sessions.CurrentBrowserSession(ctx); err != nil || active {
+		t.Fatal("registration unexpectedly established a browser session")
 	}
 	verificationToken := mail.lastToken(auth.EmailVerifyAddress)
 	if verificationToken == "" {
@@ -250,13 +305,14 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	const replacementPassword = "flow-test-replacement-password" //nolint:gosec // synthetic password used only by this lifecycle test
 	reset := executeLifecycle(ctx, t, config, "password_reset", map[string]any{
 		"token": resetToken, "password": replacementPassword, "confirmation": replacementPassword,
+		"turnstile_token": "flow-reset-turnstile",
 	})
 	var resetOutput passwordResetResponse
 	decodeOutput(t, reset.Output, &resetOutput)
 	if !resetOutput.PasswordChanged {
 		t.Fatalf("password reset output = %#v", resetOutput)
 	}
-	assertOutputOmits(t, reset.Output, resetToken, replacementPassword)
+	assertOutputOmits(t, reset.Output, resetToken, replacementPassword, "flow-reset-turnstile")
 	if updates := store.passwordUpdateCount(); updates != 1 {
 		t.Fatalf("host password update/revocation calls = %d, want 1", updates)
 	}
@@ -277,7 +333,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 		{operation: auth.BoundaryEmailVerify, token: "flow-resend-turnstile"}, //nolint:gosec // synthetic challenge response in the expected test trace
 		{operation: auth.BoundaryEmailVerify, token: "flow-verify-turnstile"},
 		{operation: auth.BoundaryPasswordReset, token: "flow-forgot-turnstile"},
-		{operation: auth.BoundaryPasswordReset},
+		{operation: auth.BoundaryPasswordReset, token: "flow-reset-turnstile"},
 		{operation: auth.BoundaryLogout},
 	}
 	gotCalls := boundary.calls()
@@ -348,7 +404,7 @@ func TestFlowRunnerTraceRedactsRuntimeAuthInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	code := runner.RunSource(context.Background(), config, string(source), "auth_full_lifecycle.nflow", payload, runner.Opts{
+	code := runner.RunSource(flowTestHTTPContext(context.Background()), config, string(source), "auth_full_lifecycle.nflow", payload, runner.Opts{
 		Verbosity: 3,
 		Stdout:    &stdout,
 		Stderr:    &stderr,
@@ -380,7 +436,7 @@ func TestBoundaryFailureDoesNotEchoRuntimeCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = runner.Execute(context.Background(), config, string(source), "auth_full_lifecycle.nflow", map[string]any{
+	_, err = runner.Execute(flowTestHTTPContext(context.Background()), config, string(source), "auth_full_lifecycle.nflow", map[string]any{
 		"operation": "login",
 		"credentials": map[string]any{
 			"identifier": "private@example.test", "password": secret, "turnstile_token": secret,
@@ -424,6 +480,11 @@ func buildFlowConfig(t *testing.T, bundle compiler.Bundle) runner.Config {
 		t.Fatal(err)
 	}
 	return config
+}
+
+func flowTestHTTPContext(ctx context.Context) context.Context {
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://auth.example.test/auth/login", http.NoBody)
+	return transport.WithHTTPExchange(ctx, request, httptest.NewRecorder())
 }
 
 func executeLifecycle(ctx context.Context, t *testing.T, config runner.Config, filename string, input map[string]any) runner.Execution {

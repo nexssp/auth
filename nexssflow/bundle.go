@@ -1,6 +1,6 @@
 // Package nexssflow exposes auth session and host-authorized lifecycle actions
-// to Flow runners. The Bundle factory supports module @require; the host must
-// still supply per-execution dependencies through WithRuntimeDependencies.
+// to Flow runners. Configured @require options declare invocation-scoped Auth
+// providers; legacy callers may continue supplying runtime dependencies.
 package nexssflow
 
 import (
@@ -8,7 +8,9 @@ import (
 	"errors"
 
 	"github.com/nexssp/flow/compiler"
+	"github.com/nexssp/flow/compiler/contracts"
 	"github.com/nexssp/kernel/action"
+	thttpflow "github.com/nexssp/transport/thttp/nexssflow"
 
 	"github.com/nexssp/auth"
 )
@@ -23,10 +25,9 @@ const (
 var fixtures embed.FS
 
 // Bundle is the conventional Flow extension factory resolved by
-// `@require github.com/nexssp/auth`. Dependencies are read from each execution
-// context, so this function never manufactures host policy, persistence, or
-// security configuration.
-func Bundle(_ map[string]string) compiler.Bundle {
+// `@require github.com/nexssp/auth`. When provider options are present, their
+// services are resolved per invocation and validated before a listener binds.
+func Bundle(opts map[string]string) compiler.Bundle {
 	actions := []action.AnyAction{
 		runtimeAction[auth.CurrentSessionRequest, auth.CurrentSessionResponse](
 			"auth.current_session", "Read the current host-owned browser session",
@@ -57,12 +58,23 @@ func Bundle(_ map[string]string) compiler.Bundle {
 		),
 	}
 	actions = append(actions, apiKeyActions()...)
-	return withAuthRoutesModule(compiler.Bundle{
-		ID:         BundleID,
-		Libraries:  []action.Library{{Name: LibraryName, Actions: actions}},
-		Fixtures:   fixtures,
-		ArgSchemas: apiKeyArgSchemas(),
-	})
+	bundle := compiler.Bundle{
+		ID:           BundleID,
+		Libraries:    []action.Library{{Name: LibraryName, Actions: actions}},
+		Fixtures:     fixtures,
+		ArgSchemas:   apiKeyArgSchemas(),
+		WrapPipeline: bridgeAuthRuntimePipeline,
+	}
+	if opts != nil && opts["store"] != "" {
+		providers, required, err := runtimeProviderBundles(opts)
+		if err != nil {
+			providers = []contracts.ServiceProvider{invalidRuntimeConfigurationProvider(err)}
+			required = []string{ServiceSlotService, thttpflow.HTTPMiddlewareServiceSlot(ServiceSlotHTTPMiddlewareName)}
+		}
+		bundle.ServiceProviders = providers
+		bundle.RequiredServices = required
+	}
+	return withAuthRoutesModule(bundle)
 }
 
 // NewBundle omits guarded auth lifecycle actions for hosts that have not
@@ -96,10 +108,11 @@ func newBundle(service *auth.Service, boundary ActionBoundary) compiler.Bundle {
 		)
 	}
 	return compiler.Bundle{
-		ID:         BundleID,
-		Libraries:  []action.Library{{Name: LibraryName, Actions: actions}},
-		Fixtures:   fixtures,
-		ArgSchemas: apiKeyArgSchemas(),
+		ID:           BundleID,
+		Libraries:    []action.Library{{Name: LibraryName, Actions: actions}},
+		Fixtures:     fixtures,
+		ArgSchemas:   apiKeyArgSchemas(),
+		WrapPipeline: bridgeHTTPExchange,
 	}
 }
 

@@ -27,6 +27,18 @@ func WithHTTPExchange(ctx context.Context, request *http.Request, response http.
 	})
 }
 
+// RequestWithHTTPExchange returns a request whose context carries its active
+// HTTP exchange while preserving the request's existing context values.
+func RequestWithHTTPExchange(request *http.Request, response http.ResponseWriter) *http.Request {
+	if request == nil {
+		return nil
+	}
+	ctx := context.WithValue(request.Context(), httpExchangeContextKey{}, HTTPExchange{
+		Request: request, Response: response,
+	})
+	return request.WithContext(ctx)
+}
+
 // HTTPExchangeFromContext returns the request-scoped exchange, if one was
 // attached by the HTTP host.
 func HTTPExchangeFromContext(ctx context.Context) (HTTPExchange, bool) {

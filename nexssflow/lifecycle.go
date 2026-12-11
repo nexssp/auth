@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 
 	"github.com/nexssp/kernel/action"
 	"github.com/nexssp/kernel/xerr"
@@ -45,10 +46,8 @@ type registerRequest struct {
 }
 
 type registerResponse struct {
-	Registered        bool                       `json:"registered"`
-	Authenticated     bool                       `json:"authenticated"`
-	EmailVerification auth.EmailVerificationMode `json:"email_verification"`
-	Message           string                     `json:"message,omitempty"`
+	RequestAccepted bool   `json:"request_accepted"`
+	Message         string `json:"message"`
 }
 
 type loginRequest struct {
@@ -119,24 +118,54 @@ func newRegisterAction(service *auth.Service, boundary ActionBoundary) action.An
 		account, err := service.RegisterPassword(ctx, attempt, string(request.Password), string(request.Confirmation))
 		notificationFailed := err != nil && account.ID != ""
 		if err != nil && !notificationFailed {
-			return registerResponse{}, safeServiceError(err)
+			return registrationErrorResponse(err)
 		}
-		mode, err := service.EmailVerificationMode(ctx)
-		if err != nil {
-			return registerResponse{}, safeServiceError(err)
+		if notificationFailed {
+			logAuthOperationFailure(ctx, "registration email delivery", err,
+				string(request.Email), string(request.Username), string(request.Password),
+				string(request.Confirmation), string(request.InviteCode), string(request.TurnstileToken))
 		}
-		authenticated := mode != auth.VerificationRequired || account.EmailVerified
-		if authenticated {
-			if err := service.StartBrowserSession(ctx, account); err != nil {
-				return registerResponse{}, safeServiceError(err)
+		return acceptedRegistrationResponse(), nil
+	})
+}
+
+func registrationErrorResponse(err error) (registerResponse, error) {
+	if errors.Is(err, auth.ErrAccountAlreadyExists) {
+		return acceptedRegistrationResponse(), nil
+	}
+	return registerResponse{}, safeServiceError(err)
+}
+
+func acceptedRegistrationResponse() registerResponse {
+	return registerResponse{
+		RequestAccepted: true,
+		Message:         "If your request is eligible, next steps will be provided.",
+	}
+}
+
+func logAuthOperationFailure(ctx context.Context, operation string, err error, sensitive ...string) {
+	if err == nil {
+		return
+	}
+	cause := redactSensitiveLogCause(err, sensitive...)
+	slog.ErrorContext(ctx, "auth operation failed", "operation", operation, "cause", cause)
+}
+
+func redactSensitiveLogCause(err error, sensitive ...string) string {
+	if err == nil {
+		return ""
+	}
+	cause := err.Error()
+	for _, value := range sensitive {
+		trimmed := strings.TrimSpace(value)
+		normalized := strings.ToLower(trimmed)
+		for _, candidate := range []string{value, trimmed, normalized} {
+			if candidate != "" {
+				cause = strings.ReplaceAll(cause, candidate, "[redacted]")
 			}
 		}
-		response := registerResponse{Registered: true, Authenticated: authenticated, EmailVerification: mode}
-		if notificationFailed {
-			response.Message = "Account created, but the verification email could not be sent. Request a new verification email if needed."
-		}
-		return response, nil
-	})
+	}
+	return cause
 }
 
 func newLoginAction(service *auth.Service, boundary ActionBoundary) action.AnyAction {
@@ -167,8 +196,11 @@ func newPasswordForgotAction(service *auth.Service, boundary ActionBoundary) act
 	return newLifecycleAction("auth.password_forgot", "Request a password-reset email without revealing whether an account exists", boundary, auth.BoundaryPasswordReset, func(request passwordForgotRequest) string {
 		return string(request.TurnstileToken)
 	}, false, func(ctx context.Context, request passwordForgotRequest) (passwordForgotResponse, error) {
-		if err := service.RequestPasswordReset(ctx, string(request.Email)); err != nil && isCancellation(err) {
-			return passwordForgotResponse{}, safeServiceError(err)
+		if err := service.RequestPasswordReset(ctx, string(request.Email)); err != nil {
+			if isCancellation(err) {
+				return passwordForgotResponse{}, safeServiceError(err)
+			}
+			logAuthOperationFailure(ctx, "password reset email delivery", err, string(request.Email), string(request.TurnstileToken))
 		}
 		return passwordForgotResponse{Message: "If an account matches that email, a reset link will be sent."}, nil
 	})
@@ -198,8 +230,11 @@ func newEmailResendAction(service *auth.Service, boundary ActionBoundary) action
 	return newLifecycleAction("auth.email_resend", "Request an email-verification message without revealing account state", boundary, auth.BoundaryEmailVerify, func(request emailResendRequest) string {
 		return string(request.TurnstileToken)
 	}, false, func(ctx context.Context, request emailResendRequest) (emailResendResponse, error) {
-		if err := service.RequestEmailVerification(ctx, string(request.Email)); err != nil && isCancellation(err) {
-			return emailResendResponse{}, safeServiceError(err)
+		if err := service.RequestEmailVerification(ctx, string(request.Email)); err != nil {
+			if isCancellation(err) {
+				return emailResendResponse{}, safeServiceError(err)
+			}
+			logAuthOperationFailure(ctx, "email verification delivery", err, string(request.Email), string(request.TurnstileToken))
 		}
 		return emailResendResponse{Message: "If verification is available for that address, an email will be sent."}, nil
 	})
@@ -230,7 +265,7 @@ func safeBoundaryError(err error) error {
 	if errors.Is(err, auth.ErrRateLimited) {
 		return xerr.TooManyRequests("Authentication request was not accepted")
 	}
-	if errors.Is(err, auth.ErrTurnstileUnavailable) {
+	if errors.Is(err, auth.ErrTurnstileUnavailable) || errors.Is(err, auth.ErrRateLimiterUnavailable) {
 		return xerr.Unavailable("Authentication request was not accepted")
 	}
 	return xerr.Forbidden("Authentication request was not accepted")

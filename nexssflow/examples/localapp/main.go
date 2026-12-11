@@ -21,6 +21,7 @@ import (
 	"github.com/nexssp/flow/runner"
 	"github.com/nexssp/kernel/action"
 	"github.com/nexssp/kernel/xctx"
+	"github.com/nexssp/transport"
 
 	"github.com/nexssp/auth"
 	"github.com/nexssp/auth/nexssflow"
@@ -592,7 +593,8 @@ func (app *localApp) runFlow(sourcePath string, input map[string]any) http.Handl
 		}
 
 		// Identity and authorization are injected from the validated host session and app-owned grants.
-		trusted := xctx.WithUserID(request.Context(), account.ID)
+		trusted := transport.WithHTTPExchange(request.Context(), request, writer)
+		trusted = xctx.WithUserID(trusted, account.ID)
 		policy := app.grants.get(account.ID)
 		trusted = xctx.WithRoles(trusted, policy.roles)
 		trusted = xctx.WithPermissions(trusted, policy.permissions)
