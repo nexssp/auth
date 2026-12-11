@@ -220,7 +220,9 @@ func TestValidateTurnstileOperations(t *testing.T) {
 	if err := ValidateTurnstileOperations(DefaultTurnstileOperations()...); err != nil {
 		t.Fatalf("default operations rejected: %v", err)
 	}
-	if err := ValidateTurnstileOperations(BoundaryOAuthCallback); !errors.Is(err, ErrTurnstileConfiguration) {
-		t.Fatalf("unsupported operation error = %v", err)
+	for _, operation := range []BoundaryOperation{BoundaryOAuthCallback, BoundaryMFASettings} {
+		if err := ValidateTurnstileOperations(operation); !errors.Is(err, ErrTurnstileConfiguration) {
+			t.Errorf("unsupported operation %q error = %v, want ErrTurnstileConfiguration", operation, err)
+		}
 	}
 }

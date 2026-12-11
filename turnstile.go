@@ -222,6 +222,7 @@ func (boundary *TurnstileRequestBoundary) AuthorizeAuthRequest(ctx context.Conte
 func DefaultTurnstileOperations() []BoundaryOperation {
 	return []BoundaryOperation{
 		BoundaryLogin,
+		BoundaryMFAVerify,
 		BoundaryRegister,
 		BoundaryPasswordReset,
 		BoundaryEmailVerify,
@@ -234,9 +235,9 @@ func DefaultTurnstileOperations() []BoundaryOperation {
 // Siteverify response for operations that accept a client-supplied response token.
 func TurnstileActionForOperation(operation BoundaryOperation) (string, bool) {
 	switch operation {
-	case BoundaryLogin, BoundaryRegister, BoundaryPasswordReset, BoundaryEmailVerify, BoundaryOAuthBegin, BoundaryDesktopStart:
+	case BoundaryLogin, BoundaryMFAVerify, BoundaryRegister, BoundaryPasswordReset, BoundaryEmailVerify, BoundaryOAuthBegin, BoundaryDesktopStart:
 		return string(operation), true
-	case BoundaryOAuthCallback, BoundaryOAuthLink, BoundaryDesktopExchange, BoundaryLogout:
+	case BoundaryMFASettings, BoundaryOAuthCallback, BoundaryOAuthLink, BoundaryDesktopExchange, BoundaryLogout:
 		return "", false
 	}
 	return "", false

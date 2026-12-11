@@ -25,8 +25,10 @@ const (
 
 var exactBoundaryOperations = map[string]BoundaryOperation{
 	http.MethodPost + " /auth/login":            BoundaryLogin,
+	http.MethodPost + " /auth/login/mfa":        BoundaryMFAVerify,
 	http.MethodPost + " /auth/register":         BoundaryRegister,
 	http.MethodPost + " /auth/logout":           BoundaryLogout,
+	http.MethodPut + " /auth/mfa/settings":      BoundaryMFASettings,
 	http.MethodPost + " /auth/password/forgot":  BoundaryPasswordReset,
 	http.MethodPost + " /auth/password/reset":   BoundaryPasswordReset,
 	http.MethodPost + " /auth/email/verify":     BoundaryEmailVerify,
@@ -47,6 +49,8 @@ type BoundaryOperation string
 
 const (
 	BoundaryLogin           BoundaryOperation = "login"
+	BoundaryMFAVerify       BoundaryOperation = "mfa_verify"
+	BoundaryMFASettings     BoundaryOperation = "mfa_settings"
 	BoundaryRegister        BoundaryOperation = "register"
 	BoundaryPasswordReset   BoundaryOperation = "password_reset"
 	BoundaryEmailVerify     BoundaryOperation = "email_verify"

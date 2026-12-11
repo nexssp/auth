@@ -1,6 +1,6 @@
 # `nexssflow`: importable authentication routes
 
-The Auth bundle exports [`nflows/auth.nflow`](nflows/auth.nflow), which defines eight route-bound pipelines: `GET /auth/session` and `POST` routes for registration, login, logout, password reset, and email verification. It does not own the HTTP listener; use Transport's standard `thttp.listen`.
+The Auth bundle exports [`nflows/auth.nflow`](nflows/auth.nflow), which defines ten route-bound pipelines: `GET /auth/session`; `PUT /auth/mfa/settings`; and `POST` routes for registration, login, email-code verification, logout, password reset, and email verification/resend. Email-code MFA is disabled by default and is required at login only for accounts that enable it after verifying their email. The login challenge stays in a short-lived, path-scoped HttpOnly cookie rather than the Flow response. The bundle does not own the HTTP listener; use Transport's standard `thttp.listen`.
 
 > **Production deployment contract.** The host-configured runtime requires production-owned credentials, policy, and infrastructure configuration. Apply `auth.runtime.migrate()` as a separate privileged deployment step; at HTTP startup call `auth.runtime.initialize()` before `thttp.listen`, then `auth.runtime.shutdown()` after the listener exits. Do not use the development SQLite provider set for production.
 

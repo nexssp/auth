@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"math/big"
 	"os"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nexssp/kernel/xerr"
 )
@@ -158,8 +160,107 @@ func (p *EmailMFAProvider) Verify(ctx context.Context, user *User, input string)
 }
 
 func maskEmail(email string) string {
+	local, domain, ok := strings.Cut(email, "@")
+	if ok && local != "" && domain != "" {
+		firstRune, _ := utf8.DecodeRuneInString(local)
+		return string(firstRune) + "***@" + domain
+	}
 	if len(email) < 5 {
 		return email
 	}
 	return email[0:1] + "***" + email[len(email)-4:]
+}
+
+const (
+	emailMFACodeTTL         = 5 * time.Minute
+	emailMFACodeMaxAttempts = 5
+)
+
+// EmailMFAChallengeStore persists one active, short-lived code challenge per
+// account. Implementations must atomically count failed attempts and consume a
+// successful challenge; only a keyed verifier, never the six-digit code, is stored.
+type EmailMFAChallengeStore interface {
+	CreateEmailMFAChallenge(ctx context.Context, digest, subject string, authVersion uint64, verifier string, expiresAt time.Time) error
+	ConsumeEmailMFAChallenge(ctx context.Context, digest, verifier string, now time.Time, maxAttempts int) (subject string, authVersion uint64, err error)
+	RevokeEmailMFAChallenge(ctx context.Context, digest string) error
+}
+
+// EmailCodeMFAProvider sends six-digit one-time codes through the host's email
+// sender. Other delivery methods can implement SecondFactorProvider separately.
+type EmailCodeMFAProvider struct {
+	store  EmailMFAChallengeStore
+	emails EmailSender
+	pepper []byte
+	now    func() time.Time
+}
+
+// NewEmailCodeMFAProvider creates the extensible Service-level email factor.
+// Use the same random 32-byte-or-longer pepper on every application replica.
+func NewEmailCodeMFAProvider(store EmailMFAChallengeStore, emails EmailSender, pepper []byte) (*EmailCodeMFAProvider, error) {
+	if store == nil || emails == nil {
+		return nil, ErrSecondFactorUnavailable
+	}
+	if len(pepper) < 32 {
+		return nil, ErrInvalidMFAPepper
+	}
+	return &EmailCodeMFAProvider{store: store, emails: emails, pepper: append([]byte(nil), pepper...), now: time.Now}, nil
+}
+
+func (provider *EmailCodeMFAProvider) ID() string { return emailField }
+
+func (provider *EmailCodeMFAProvider) Challenge(ctx context.Context, account Account) (SecondFactorChallenge, error) {
+	if provider == nil || provider.store == nil || provider.emails == nil || len(provider.pepper) < 32 {
+		return SecondFactorChallenge{}, ErrSecondFactorUnavailable
+	}
+	if account.ID == "" || account.Email == "" {
+		return SecondFactorChallenge{}, ErrInvalidInput
+	}
+	if !account.EmailVerified {
+		return SecondFactorChallenge{}, ErrEmailNotVerified
+	}
+	challenge, err := NewOpaqueToken()
+	if err != nil {
+		return SecondFactorChallenge{}, fmt.Errorf("auth: generate email MFA challenge: %w", err)
+	}
+	codeNumber, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return SecondFactorChallenge{}, fmt.Errorf("auth: generate email MFA code: %w", err)
+	}
+	code := fmt.Sprintf("%06d", codeNumber.Int64())
+	expiresAt := provider.now().Add(emailMFACodeTTL)
+	verifier := emailMFACodeVerifier(provider.pepper, challenge.Value, code)
+	if err := provider.store.CreateEmailMFAChallenge(ctx, challenge.Digest, account.ID, account.AuthVersion, verifier, expiresAt); err != nil {
+		return SecondFactorChallenge{}, fmt.Errorf("auth: store email MFA challenge: %w", err)
+	}
+	if err := provider.emails.SendAuthEmail(ctx, AuthEmail{
+		Kind: EmailLoginCode, To: account.Email, Code: code, ExpiresAt: expiresAt,
+	}); err != nil {
+		revokeErr := provider.store.RevokeEmailMFAChallenge(ctx, challenge.Digest)
+		return SecondFactorChallenge{}, errors.Join(fmt.Errorf("auth: send email MFA code: %w", err), revokeErr)
+	}
+	return SecondFactorChallenge{Token: challenge.Value, Method: provider.ID(), Hint: maskEmail(account.Email)}, nil
+}
+
+func (provider *EmailCodeMFAProvider) Verify(ctx context.Context, token, response string) (SecondFactorProof, error) {
+	if provider == nil || provider.store == nil || len(provider.pepper) < 32 {
+		return SecondFactorProof{}, ErrSecondFactorUnavailable
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(decoded) != tokenEntropyBytes || base64.RawURLEncoding.EncodeToString(decoded) != token {
+		return SecondFactorProof{}, ErrInvalidSecondFactor
+	}
+	verifier := emailMFACodeVerifier(provider.pepper, token, response)
+	subject, authVersion, err := provider.store.ConsumeEmailMFAChallenge(
+		ctx, TokenDigest(token), verifier, provider.now(), emailMFACodeMaxAttempts,
+	)
+	if err != nil {
+		return SecondFactorProof{}, err
+	}
+	return SecondFactorProof{Subject: subject, AuthVersion: authVersion}, nil
+}
+
+func emailMFACodeVerifier(pepper []byte, challengeToken, code string) string {
+	mac := hmac.New(sha256.New, pepper)
+	_, _ = mac.Write([]byte("nexss/auth/email-login-mfa/v1\x00" + challengeToken + "\x00" + code))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

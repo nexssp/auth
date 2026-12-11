@@ -186,11 +186,11 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	if err := compiler.ValidateBundle(bundle); err != nil {
 		t.Fatal(err)
 	}
-	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 17 {
+	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 19 {
 		t.Fatalf("bundle registration = %#v", bundle)
 	}
 	wantActions := []string{
-		"auth.current_session", "auth.register", "auth.login", "auth.logout",
+		"auth.current_session", "auth.register", "auth.login", "auth.login_mfa", "auth.second_factor_settings_set", "auth.logout",
 		"auth.password_forgot", "auth.password_reset", "auth.email_verify", "auth.email_resend",
 		"auth.api_key_new", "auth.api_key_parse", "auth.api_key_authorization_digest",
 		"auth.api_key_authorization_verify", "auth.api_key_reveal_once", "auth.api_key_active",
@@ -351,6 +351,116 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	}
 }
 
+func TestLoginRequiresAndCompletesSecondFactorBeforeSession(t *testing.T) {
+	accounts := &flowTestAccounts{byID: make(map[string]auth.Account), byEmail: make(map[string]string), byIdentifier: make(map[string]string)}
+	policy := &flowTestPolicy{mode: auth.VerificationDisabled, accounts: accounts}
+	sessions := &flowTestSessions{}
+	factor := &flowTestSecondFactor{token: "flow-mfa-challenge-token", code: "031764"} //nolint:gosec // fixed in-memory MFA fixture, never a real credential
+	factorSettings := &flowTestSecondFactorSettings{enabled: map[string]bool{"flow-mfa-account\x00email": true}}
+	service, err := auth.NewService(auth.ServiceConfig{
+		Accounts: accounts, Policy: policy, BrowserSessions: sessions,
+		BrowserSessionLifetime: func(context.Context, auth.Account) (time.Duration, error) { return time.Hour, nil },
+		SecondFactor:           factor, SecondFactorSettings: factorSettings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	passwordHash, err := auth.HashPassword("flow-mfa-test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts.put(auth.Account{
+		ID: "flow-mfa-account", Email: "mfa-user@example.test", Username: "mfa-user",
+		PasswordHash: passwordHash, EmailVerified: true, AuthVersion: 7,
+	})
+	boundary := &flowTestBoundary{}
+	bundle, err := NewBundleWithBoundary(service, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := buildFlowConfig(t, bundle)
+	ctx, err := WithRuntimeDependencies(context.Background(), service, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = flowTestHTTPContext(ctx)
+
+	login := executeLifecycle(ctx, t, config, "login", map[string]any{ //nolint:gosec // synthetic credentials used only by this test
+		"identifier": "mfa-user@example.test", "password": "flow-mfa-test-password",
+		"turnstile_token": "flow-mfa-login-turnstile",
+	})
+	var loginOutput loginResponse
+	decodeOutput(t, login.Output, &loginOutput)
+	if loginOutput.Authenticated || !loginOutput.ChallengeRequired || loginOutput.ChallengeMethod != "email" || loginOutput.ChallengeHint != "m***@example.test" || loginOutput.CredentialType != "second_factor" {
+		t.Fatalf("password login output = %#v", loginOutput)
+	}
+	assertOutputOmits(t, login.Output, factor.token)
+	challengeCookie := secondFactorChallengeCookieFromResponse(ctx, t)
+	if challengeCookie.Value != factor.token {
+		t.Fatalf("challenge cookie value = %q, want issued challenge", challengeCookie.Value)
+	}
+	if _, active, err := sessions.CurrentBrowserSession(ctx); err != nil || active {
+		t.Fatalf("password login established session before MFA: active=%v err=%v", active, err)
+	}
+
+	verifyCtx := flowTestHTTPContextWithCookie(ctx, challengeCookie)
+	verified := executeLifecycle(verifyCtx, t, config, "login_mfa", map[string]any{ //nolint:gosec // synthetic MFA response values used only by this test
+		"code":            factor.code,
+		"turnstile_token": "flow-mfa-verify-turnstile",
+	})
+	var verifyOutput mfaVerifyResponse
+	decodeOutput(t, verified.Output, &verifyOutput)
+	if !verifyOutput.Authenticated || verifyOutput.CredentialType != "browser_session" {
+		t.Fatalf("MFA verification output = %#v", verifyOutput)
+	}
+	if _, active, err := sessions.CurrentBrowserSession(verifyCtx); err != nil || !active {
+		t.Fatalf("verified MFA did not establish session: active=%v err=%v", active, err)
+	}
+	assertSecondFactorChallengeCookieCleared(verifyCtx, t)
+	wantCalls := []flowBoundaryCall{
+		{operation: auth.BoundaryLogin, token: "flow-mfa-login-turnstile"},      //nolint:gosec // synthetic challenge response in the expected test trace
+		{operation: auth.BoundaryMFAVerify, token: "flow-mfa-verify-turnstile"}, //nolint:gosec // synthetic challenge response in the expected test trace
+	}
+	if got := boundary.calls(); len(got) != len(wantCalls) || got[0] != wantCalls[0] || got[1] != wantCalls[1] {
+		t.Fatalf("MFA request boundary calls = %#v, want %#v", got, wantCalls)
+	}
+}
+
+func TestLoginDoesNotRequireSecondFactorWithoutAccountOptIn(t *testing.T) {
+	accounts := &flowTestAccounts{byID: make(map[string]auth.Account), byEmail: make(map[string]string), byIdentifier: make(map[string]string)}
+	policy := &flowTestPolicy{mode: auth.VerificationDisabled, accounts: accounts}
+	sessions := &flowTestSessions{}
+	factor := &flowTestSecondFactor{token: "unused-challenge-token", code: "031764"}
+	factorSettings := &flowTestSecondFactorSettings{enabled: make(map[string]bool)}
+	service, err := auth.NewService(auth.ServiceConfig{
+		Accounts: accounts, Policy: policy, BrowserSessions: sessions,
+		BrowserSessionLifetime: func(context.Context, auth.Account) (time.Duration, error) { return time.Hour, nil },
+		SecondFactor:           factor, SecondFactorSettings: factorSettings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	passwordHash, err := auth.HashPassword("flow-mfa-test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts.put(auth.Account{
+		ID: "flow-no-mfa-account", Email: "password-only@example.test", Username: "password-only",
+		PasswordHash: passwordHash, EmailVerified: true,
+	})
+
+	result, err := service.LoginWithPassword(flowTestHTTPContext(context.Background()), "password-only@example.test", "flow-mfa-test-password")
+	if err != nil {
+		t.Fatalf("password-only LoginWithPassword(): %v", err)
+	}
+	if !result.Authenticated || result.Challenge != nil || factor.challengeCalls != 0 {
+		t.Fatalf("login without opt-in = %#v, challenge calls=%d", result, factor.challengeCalls)
+	}
+	if _, active, err := sessions.CurrentBrowserSession(context.Background()); err != nil || !active {
+		t.Fatalf("password-only login session = (active=%t, err=%v), want active", active, err)
+	}
+}
+
 func TestNFlowSourcesContainNoCredentialLiterals(t *testing.T) {
 	sources := []string{
 		"examples/auth_full_lifecycle.nflow",
@@ -486,7 +596,59 @@ func buildFlowConfig(t *testing.T, bundle compiler.Bundle) runner.Config {
 func flowTestHTTPContext(ctx context.Context) context.Context {
 	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://auth.example.test/auth/login", http.NoBody)
 	request = withAuthHTTPMiddlewareContext(request, "")
-	return transport.WithHTTPExchange(request.Context(), request, httptest.NewRecorder())
+	response := httptest.NewRecorder()
+	exchangeContext := transport.WithHTTPExchange(request.Context(), request, response)
+	return context.WithValue(exchangeContext, flowTestResponseRecorderKey{}, response)
+}
+
+func flowTestHTTPContextWithCookie(ctx context.Context, cookie *http.Cookie) context.Context {
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://auth.example.test/auth/login/mfa", http.NoBody)
+	request.AddCookie(cookie)
+	request = withAuthHTTPMiddlewareContext(request, "")
+	response := httptest.NewRecorder()
+	exchangeContext := transport.WithHTTPExchange(request.Context(), request, response)
+	return context.WithValue(exchangeContext, flowTestResponseRecorderKey{}, response)
+}
+
+type flowTestResponseRecorderKey struct{}
+
+func secondFactorChallengeCookieFromResponse(ctx context.Context, t *testing.T) *http.Cookie {
+	t.Helper()
+	response, ok := ctx.Value(flowTestResponseRecorderKey{}).(*httptest.ResponseRecorder)
+	if !ok {
+		t.Fatalf("MFA response recorder type = %T, want *httptest.ResponseRecorder", ctx.Value(flowTestResponseRecorderKey{}))
+	}
+	var challengeCookie *http.Cookie
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == secondFactorChallengeCookieName {
+			challengeCookie = cookie
+		}
+	}
+	if challengeCookie == nil {
+		t.Fatal("MFA challenge response did not set its cookie")
+	}
+	if challengeCookie.Value == "" || challengeCookie.Path != secondFactorChallengeCookiePath || challengeCookie.Domain != "" || !challengeCookie.HttpOnly || !challengeCookie.Secure || challengeCookie.SameSite != http.SameSiteLaxMode || challengeCookie.MaxAge != int(secondFactorChallengeCookieTTL/time.Second) {
+		t.Fatalf("MFA challenge cookie attributes = %#v", challengeCookie)
+	}
+	now := time.Now()
+	if !challengeCookie.Expires.After(now) || challengeCookie.Expires.After(now.Add(6*time.Minute)) {
+		t.Fatalf("MFA challenge cookie expiry = %v, want within five minutes", challengeCookie.Expires)
+	}
+	return challengeCookie
+}
+
+func assertSecondFactorChallengeCookieCleared(ctx context.Context, t *testing.T) {
+	t.Helper()
+	response, ok := ctx.Value(flowTestResponseRecorderKey{}).(*httptest.ResponseRecorder)
+	if !ok {
+		t.Fatalf("MFA response recorder type = %T, want *httptest.ResponseRecorder", ctx.Value(flowTestResponseRecorderKey{}))
+	}
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == secondFactorChallengeCookieName && cookie.MaxAge < 0 {
+			return
+		}
+	}
+	t.Fatal("successful MFA verification did not clear its challenge cookie")
 }
 
 func executeLifecycle(ctx context.Context, t *testing.T, config runner.Config, filename string, input map[string]any) runner.Execution {
@@ -675,6 +837,50 @@ func (*flowTestPolicy) ProvisionProviderAccount(context.Context, auth.ProviderId
 	return auth.Account{}, errors.New("not used")
 }
 
+type flowTestSecondFactor struct {
+	token          string
+	code           string
+	subject        string
+	version        uint64
+	challengeCalls int
+}
+
+func (*flowTestSecondFactor) ID() string { return "email" }
+
+func (factor *flowTestSecondFactor) Challenge(_ context.Context, account auth.Account) (auth.SecondFactorChallenge, error) {
+	factor.challengeCalls++
+	factor.subject, factor.version = account.ID, account.AuthVersion
+	return auth.SecondFactorChallenge{Token: factor.token, Method: "email", Hint: "m***@example.test"}, nil
+}
+
+func (factor *flowTestSecondFactor) Verify(_ context.Context, token, response string) (auth.SecondFactorProof, error) {
+	if token != factor.token || response != factor.code {
+		return auth.SecondFactorProof{}, auth.ErrInvalidSecondFactor
+	}
+	return auth.SecondFactorProof{Subject: factor.subject, AuthVersion: factor.version}, nil
+}
+
+type flowTestSecondFactorSettings struct {
+	mu      sync.Mutex
+	enabled map[string]bool
+}
+
+func (settings *flowTestSecondFactorSettings) SecondFactorEnabled(_ context.Context, subject, providerID string) (bool, error) {
+	settings.mu.Lock()
+	defer settings.mu.Unlock()
+	return settings.enabled[subject+"\x00"+providerID], nil
+}
+
+func (settings *flowTestSecondFactorSettings) SetSecondFactorEnabled(_ context.Context, subject, providerID string, enabled bool) error {
+	settings.mu.Lock()
+	defer settings.mu.Unlock()
+	if settings.enabled == nil {
+		settings.enabled = make(map[string]bool)
+	}
+	settings.enabled[subject+"\x00"+providerID] = enabled
+	return nil
+}
+
 type flowTestSessions struct {
 	mu      sync.Mutex
 	session auth.BrowserSession
@@ -789,4 +995,69 @@ func (store *flowTestTokenStore) RevokeOneTimeToken(_ context.Context, digest st
 	delete(store.tokens, digest)
 	store.mu.Unlock()
 	return nil
+}
+
+func TestFlowRunnerTraceDoesNotExposeSecondFactorChallenge(t *testing.T) {
+	accounts := &flowTestAccounts{byID: make(map[string]auth.Account), byEmail: make(map[string]string), byIdentifier: make(map[string]string)}
+	policy := &flowTestPolicy{mode: auth.VerificationDisabled, accounts: accounts}
+	sessions := &flowTestSessions{}
+	factor := &flowTestSecondFactor{token: "trace-mfa-challenge-token", code: "031764"} //nolint:gosec // fixed in-memory MFA fixture, never a real credential
+	factorSettings := &flowTestSecondFactorSettings{enabled: map[string]bool{"trace-mfa-account\x00email": true}}
+	service, err := auth.NewService(auth.ServiceConfig{
+		Accounts: accounts, Policy: policy, BrowserSessions: sessions,
+		BrowserSessionLifetime: func(context.Context, auth.Account) (time.Duration, error) { return time.Hour, nil },
+		SecondFactor:           factor, SecondFactorSettings: factorSettings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	passwordHash, err := auth.HashPassword("trace-mfa-correct-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts.put(auth.Account{
+		ID: "trace-mfa-account", Email: "trace-mfa-user@example.test", Username: "trace-mfa-user",
+		PasswordHash: passwordHash, EmailVerified: true,
+	})
+	boundary := &flowTestBoundary{}
+	bundle, err := NewBundleWithBoundary(service, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := buildFlowConfig(t, bundle)
+	ctx, err := WithRuntimeDependencies(context.Background(), service, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = flowTestHTTPContext(ctx)
+	source, err := fs.ReadFile(bundle.Fixtures, "examples/auth_full_lifecycle.nflow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"operation": "login",
+		"credentials": map[string]any{ //nolint:gosec // synthetic input used only to verify trace redaction
+			"identifier": "trace-mfa-user@example.test", "password": "trace-mfa-correct-password",
+			"turnstile_token": "trace-mfa-turnstile",
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	code := runner.RunSource(ctx, config, string(source), "auth_full_lifecycle.nflow", payload, runner.Opts{
+		Verbosity: 3,
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("RunSource code=%d, stdout=%s, stderr=%s", code, stdout.String(), stderr.String())
+	}
+	challengeCookie := secondFactorChallengeCookieFromResponse(ctx, t)
+	if challengeCookie.Value != factor.token {
+		t.Fatalf("challenge cookie value = %q, want issued challenge", challengeCookie.Value)
+	}
+	trace := stdout.String() + stderr.String()
+	for _, secret := range []string{factor.token, "trace-mfa-user@example.test", "trace-mfa-correct-password", "trace-mfa-turnstile"} {
+		if strings.Contains(trace, secret) {
+			t.Fatalf("verbose Flow trace exposed MFA runtime secret %q:\n%s", secret, trace)
+		}
+	}
 }

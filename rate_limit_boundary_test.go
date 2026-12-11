@@ -120,6 +120,9 @@ func TestBoundaryOperationForRejectsMalformedOAuthProviderPaths(t *testing.T) {
 	}{
 		{method: http.MethodPost, path: "/auth/oauth/google/begin", want: BoundaryOAuthBegin, ok: true},
 		{method: http.MethodGet, path: "/auth/oauth/google/callback", want: BoundaryOAuthCallback, ok: true},
+		{method: http.MethodPost, path: "/auth/login/mfa", want: BoundaryMFAVerify, ok: true},
+		{method: http.MethodPut, path: "/auth/mfa/settings", want: BoundaryMFASettings, ok: true},
+		{method: http.MethodGet, path: "/auth/mfa/settings"},
 		{method: http.MethodPost, path: "/auth/oauth/google%2Fattacker/begin", want: BoundaryOAuthBegin, ok: true},
 		{method: http.MethodGet, path: "/auth/oauth/google%2Fattacker/callback", want: BoundaryOAuthCallback, ok: true},
 		{method: http.MethodPost, path: "/auth/%6Cogin", want: BoundaryLogin, ok: true},

@@ -38,14 +38,16 @@ func TestBundleExportsAuthRouteSourceModule(t *testing.T) {
 	}
 
 	wantRoutes := map[string]thttp.HTTPRoute{
-		"auth_current_session": {Method: "GET", Path: "/auth/session"},
-		"auth_register":        {Method: "POST", Path: "/auth/register"},
-		"auth_login":           {Method: "POST", Path: "/auth/login"},
-		"auth_logout":          {Method: "POST", Path: "/auth/logout"},
-		"auth_password_forgot": {Method: "POST", Path: "/auth/password/forgot"},
-		"auth_password_reset":  {Method: "POST", Path: "/auth/password/reset"},
-		"auth_email_verify":    {Method: "POST", Path: "/auth/email/verify"},
-		"auth_email_resend":    {Method: "POST", Path: "/auth/email/resend"},
+		"auth_current_session":            {Method: "GET", Path: "/auth/session"},
+		"auth_register":                   {Method: "POST", Path: "/auth/register"},
+		"auth_login":                      {Method: "POST", Path: "/auth/login"},
+		"auth_login_mfa":                  {Method: "POST", Path: "/auth/login/mfa"},
+		"auth_second_factor_settings_set": {Method: "PUT", Path: "/auth/mfa/settings"},
+		"auth_logout":                     {Method: "POST", Path: "/auth/logout"},
+		"auth_password_forgot":            {Method: "POST", Path: "/auth/password/forgot"},
+		"auth_password_reset":             {Method: "POST", Path: "/auth/password/reset"},
+		"auth_email_verify":               {Method: "POST", Path: "/auth/email/verify"},
+		"auth_email_resend":               {Method: "POST", Path: "/auth/email/resend"},
 	}
 	for name, want := range wantRoutes {
 		t.Run(name, func(t *testing.T) {

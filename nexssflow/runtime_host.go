@@ -121,6 +121,7 @@ type hostRuntimeConfig struct {
 	publicOrigin         string
 	turnstileSecret      string
 	turnstileHostname    string
+	mfaPepper            []byte
 	emailVerification    auth.EmailVerificationMode
 	registrationEnabled  bool
 	termsRequired        bool
@@ -342,14 +343,19 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		_ = redisClient.Close()
 		return nil, fmt.Errorf("auth runtime: configure Cloudflare Turnstile: %w", err)
 	}
+	secondFactor, err := auth.NewEmailCodeMFAProvider(store.EmailMFAChallenges(), emails, config.mfaPepper)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, fmt.Errorf("auth runtime: configure email MFA: %w", err)
+	}
 
 	service, err := auth.NewService(auth.ServiceConfig{
 		Accounts: store, Policy: store, BrowserSessions: store,
 		BrowserSessionLifetime: func(context.Context, auth.Account) (time.Duration, error) {
 			return config.sessionAbsoluteLife, nil
 		},
-		Emails: emails, PasswordResetTokens: store.PasswordResetTokens(),
-		EmailVerifyTokens: store.EmailVerificationTokens(),
+		Emails: emails, SecondFactor: secondFactor, SecondFactorSettings: store,
+		PasswordResetTokens: store.PasswordResetTokens(), EmailVerifyTokens: store.EmailVerificationTokens(),
 	})
 	if err != nil {
 		_ = redisClient.Close()
@@ -374,7 +380,7 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		return nil, fmt.Errorf("auth runtime: configure request rate limiting: %w", err)
 	}
 	flowBoundary, err := NewTurnstileActionBoundary(&runtimeActionBoundary{requests: requestBoundary}, turnstile,
-		auth.BoundaryLogin, auth.BoundaryRegister, auth.BoundaryPasswordReset, auth.BoundaryEmailVerify)
+		auth.BoundaryLogin, auth.BoundaryMFAVerify, auth.BoundaryRegister, auth.BoundaryPasswordReset, auth.BoundaryEmailVerify)
 	if err != nil {
 		_ = redisClient.Close()
 		return nil, fmt.Errorf("auth runtime: configure Flow action boundary: %w", err)
@@ -519,6 +525,11 @@ func loadHostRuntimePolicyConfig(config *hostRuntimeConfig) error {
 	if config.turnstileHostname, err = requiredEnvironment("AUTH_TURNSTILE_HOSTNAME"); err != nil {
 		return err
 	}
+	pepper, err := requiredSecretEnvironment("AUTH_MFA_PEPPER")
+	if err != nil {
+		return err
+	}
+	config.mfaPepper = []byte(pepper)
 	mode, err := requiredEnvironment("AUTH_EMAIL_VERIFICATION_MODE")
 	if err != nil {
 		return err
@@ -620,6 +631,7 @@ func validateHostRuntimeConfig(config hostRuntimeConfig) error {
 		validateHostRuntimeOriginAndCookies,
 		validateHostRuntimeSessionLifetime,
 		validateHostRuntimeTurnstile,
+		validateHostRuntimeMFA,
 		validateHostRuntimeSMTP,
 		validateHostRuntimeRateLimits,
 	}
@@ -708,6 +720,13 @@ func validateHostRuntimeTurnstile(config hostRuntimeConfig) error {
 	host := strings.ToLower(origin.Hostname())
 	if !strings.EqualFold(host, config.turnstileHostname) {
 		return errors.New("auth runtime: AUTH_TURNSTILE_HOSTNAME must match AUTH_PUBLIC_ORIGIN's hostname")
+	}
+	return nil
+}
+
+func validateHostRuntimeMFA(config hostRuntimeConfig) error {
+	if len(config.mfaPepper) < 32 {
+		return errors.New("auth runtime: AUTH_MFA_PEPPER must contain at least 32 bytes and remain stable across replicas")
 	}
 	return nil
 }

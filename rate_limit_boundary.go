@@ -125,7 +125,7 @@ func (boundary *RateLimitedRequestBoundary) allow(ctx context.Context, operation
 
 func validBoundaryOperation(operation BoundaryOperation) bool {
 	switch operation {
-	case BoundaryLogin, BoundaryRegister, BoundaryPasswordReset, BoundaryEmailVerify,
+	case BoundaryLogin, BoundaryMFAVerify, BoundaryMFASettings, BoundaryRegister, BoundaryPasswordReset, BoundaryEmailVerify,
 		BoundaryOAuthBegin, BoundaryOAuthCallback, BoundaryOAuthLink,
 		BoundaryDesktopStart, BoundaryDesktopExchange, BoundaryLogout:
 		return true

@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/nexssp/kernel/action"
+	"github.com/nexssp/kernel/xctx"
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/auth"
@@ -57,8 +60,30 @@ type loginRequest struct {
 }
 
 type loginResponse struct {
+	Authenticated     bool   `json:"authenticated"`
+	ChallengeRequired bool   `json:"challenge_required"`
+	ChallengeMethod   string `json:"challenge_method,omitempty"`
+	ChallengeHint     string `json:"challenge_hint,omitempty"`
+	CredentialType    string `json:"credential_type"`
+}
+
+type mfaVerifyRequest struct {
+	Code           sensitiveInput `json:"code"`
+	TurnstileToken sensitiveInput `json:"turnstile_token"`
+}
+
+type mfaVerifyResponse struct {
 	Authenticated  bool   `json:"authenticated"`
 	CredentialType string `json:"credential_type"`
+}
+
+type secondFactorSettingsRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+type secondFactorSettingsResponse struct {
+	Enabled bool   `json:"enabled"`
+	Method  string `json:"method"`
 }
 
 type logoutRequest struct{}
@@ -169,17 +194,132 @@ func redactSensitiveLogCause(err error, sensitive ...string) string {
 }
 
 func newLoginAction(service *auth.Service, boundary ActionBoundary) action.AnyAction {
-	return newLifecycleAction("auth.login", "Authenticate with a password and establish a host-owned browser session", boundary, auth.BoundaryLogin, func(request loginRequest) string {
+	return newLifecycleAction("auth.login", "Authenticate with a password and begin a host-owned second-factor login", boundary, auth.BoundaryLogin, func(request loginRequest) string {
 		return string(request.TurnstileToken)
 	}, false, func(ctx context.Context, request loginRequest) (loginResponse, error) {
-		account, err := service.AuthenticatePassword(ctx, string(request.Identifier), string(request.Password))
+		if err := clearExistingSecondFactorChallengeCookie(ctx); err != nil {
+			return loginResponse{}, xerr.Unavailable("Sign-in is unavailable")
+		}
+		result, err := service.LoginWithPassword(ctx, string(request.Identifier), string(request.Password))
 		if err != nil {
 			return loginResponse{}, safeServiceError(err)
 		}
-		if err := service.StartBrowserSession(ctx, account); err != nil {
-			return loginResponse{}, safeServiceError(err)
+		if result.Challenge != nil {
+			if err := writeSecondFactorChallengeCookie(ctx, result.Challenge.Token); err != nil {
+				return loginResponse{}, xerr.Unavailable("Sign-in verification is unavailable")
+			}
+			return loginResponse{
+				ChallengeRequired: true,
+				ChallengeMethod:   result.Challenge.Method, ChallengeHint: result.Challenge.Hint,
+				CredentialType: "second_factor",
+			}, nil
 		}
-		return loginResponse{Authenticated: true, CredentialType: "browser_session"}, nil
+		return loginResponse{Authenticated: result.Authenticated, CredentialType: "browser_session"}, nil
+	})
+}
+
+func newMFAVerifyAction(service *auth.Service, boundary ActionBoundary) action.AnyAction {
+	return newLifecycleAction("auth.login_mfa", "Verify a second-factor challenge and establish a host-owned browser session", boundary, auth.BoundaryMFAVerify, func(request mfaVerifyRequest) string {
+		return string(request.TurnstileToken)
+	}, false, func(ctx context.Context, request mfaVerifyRequest) (mfaVerifyResponse, error) {
+		token, err := secondFactorChallengeCookie(ctx)
+		if err != nil {
+			return mfaVerifyResponse{}, safeServiceError(auth.ErrInvalidSecondFactor)
+		}
+		if err := service.CompleteSecondFactorLogin(ctx, token, string(request.Code)); err != nil {
+			return mfaVerifyResponse{}, safeServiceError(err)
+		}
+		if err := writeSecondFactorChallengeCookie(ctx, ""); err != nil {
+			return mfaVerifyResponse{}, xerr.Unavailable("Sign-in verification is unavailable")
+		}
+		return mfaVerifyResponse{Authenticated: true, CredentialType: "browser_session"}, nil
+	})
+}
+
+const (
+	secondFactorChallengeCookieName = "nflow_auth_mfa_challenge"
+	secondFactorChallengeCookiePath = "/auth/login/mfa"
+	secondFactorChallengeCookieTTL  = 5 * time.Minute
+)
+
+func writeSecondFactorChallengeCookie(ctx context.Context, token string) error {
+	exchange, ok := auth.HTTPExchangeFromContext(ctx)
+	if !ok || exchange.Request == nil || exchange.Response == nil {
+		return errors.New("nexssflow: MFA challenge requires an HTTP exchange")
+	}
+	request := exchange.Request
+	secure := request.TLS != nil || (request.URL != nil && request.URL.Scheme == "https") || strings.HasPrefix(strings.ToLower(request.Header.Get("Origin")), "https://")
+	cookie := &http.Cookie{ //nolint:gosec // Secure is enabled for HTTPS; local HTTP development intentionally remains supported.
+		Name: secondFactorChallengeCookieName, Value: token, Path: secondFactorChallengeCookiePath,
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
+	}
+	if token == "" {
+		cookie.MaxAge = -1
+		cookie.Expires = time.Unix(1, 0)
+	} else {
+		cookie.MaxAge = int(secondFactorChallengeCookieTTL / time.Second)
+		cookie.Expires = time.Now().Add(secondFactorChallengeCookieTTL)
+	}
+	http.SetCookie(exchange.Response, cookie)
+	return nil
+}
+
+func clearExistingSecondFactorChallengeCookie(ctx context.Context) error {
+	exchange, ok := auth.HTTPExchangeFromContext(ctx)
+	if !ok || exchange.Request == nil {
+		return errors.New("nexssflow: MFA challenge requires an HTTP request")
+	}
+	for _, cookie := range exchange.Request.Cookies() {
+		if cookie.Name == secondFactorChallengeCookieName {
+			return writeSecondFactorChallengeCookie(ctx, "")
+		}
+	}
+	return nil
+}
+
+func secondFactorChallengeCookie(ctx context.Context) (string, error) {
+	exchange, ok := auth.HTTPExchangeFromContext(ctx)
+	if !ok || exchange.Request == nil {
+		return "", auth.ErrInvalidSecondFactor
+	}
+	var token string
+	found := false
+	for _, cookie := range exchange.Request.Cookies() {
+		if cookie.Name != secondFactorChallengeCookieName {
+			continue
+		}
+		if found || cookie.Value == "" || len(cookie.Value) > 512 || strings.TrimSpace(cookie.Value) != cookie.Value {
+			return "", auth.ErrInvalidSecondFactor
+		}
+		token, found = cookie.Value, true
+	}
+	if !found {
+		return "", auth.ErrInvalidSecondFactor
+	}
+	return token, nil
+}
+
+func newSetSecondFactorAction(service *auth.Service, boundary ActionBoundary) action.AnyAction {
+	return newLifecycleAction("auth.second_factor_settings_set", "Enable or disable the current account's configured second-factor method", boundary, auth.BoundaryMFASettings, func(secondFactorSettingsRequest) string { return "" }, true, func(ctx context.Context, request secondFactorSettingsRequest) (secondFactorSettingsResponse, error) {
+		userID := xctx.UserIDFrom(ctx)
+		if userID == "" {
+			return secondFactorSettingsResponse{}, xerr.Unauthorized("Not authenticated")
+		}
+		account, authenticated, err := service.CurrentBrowserAccount(ctx)
+		if err != nil {
+			return secondFactorSettingsResponse{}, safeServiceError(err)
+		}
+		if !authenticated || account.ID != userID {
+			return secondFactorSettingsResponse{}, xerr.Unauthorized("Not authenticated")
+		}
+		if err = service.SetSecondFactorEnabled(ctx, account.ID, request.Enabled); err != nil {
+			return secondFactorSettingsResponse{}, safeServiceError(err)
+		}
+		settings, err := service.SecondFactorSettingsForAccount(ctx, account.ID)
+		if err != nil {
+			return secondFactorSettingsResponse{}, safeServiceError(err)
+		}
+		return secondFactorSettingsResponse{Enabled: settings.Enabled, Method: settings.Provider}, nil
 	})
 }
 
@@ -285,9 +425,11 @@ func safeServiceError(err error) error {
 		// Keep the host's uniqueness cause and submitted identity out of the
 		// public response. The conflict status still signals a registration conflict.
 		return xerr.Conflict("Registration could not be completed.")
+	case errors.Is(err, auth.ErrInvalidSecondFactor):
+		return xerr.Unauthorized("Invalid or expired one-time sign-in code")
 	case errors.Is(err, auth.ErrInvalidInput), errors.Is(err, auth.ErrInvalidOneTimeToken), errors.Is(err, auth.ErrInvalidDesktopAuth):
 		return xerr.BadRequest("Invalid authentication input")
-	case errors.Is(err, auth.ErrPasswordResetUnavailable), errors.Is(err, auth.ErrVerificationUnavailable), errors.Is(err, auth.ErrVerificationModeUnset):
+	case errors.Is(err, auth.ErrPasswordResetUnavailable), errors.Is(err, auth.ErrVerificationUnavailable), errors.Is(err, auth.ErrVerificationModeUnset), errors.Is(err, auth.ErrSecondFactorUnavailable):
 		return xerr.Unavailable("Authentication operation is unavailable")
 	default:
 		return xerr.Internal("Authentication operation failed")

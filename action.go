@@ -20,8 +20,10 @@ type CurrentSessionRequest struct{}
 // caller. Password hashes, bearer credentials, and auth-version state are never
 // returned by this action.
 type CurrentSessionResponse struct {
-	AccountID     string `json:"account_id"`
-	EmailVerified bool   `json:"email_verified"`
+	AccountID           string `json:"account_id"`
+	EmailVerified       bool   `json:"email_verified"`
+	SecondFactorEnabled bool   `json:"second_factor_enabled"`
+	SecondFactorMethod  string `json:"second_factor_method,omitempty"`
 }
 
 // NewCurrentSessionAction returns the read-only Kernel action surface for auth.
@@ -44,7 +46,14 @@ func NewCurrentSessionAction(service *Service) *action.BuiltAction[CurrentSessio
 		if !authenticated || account.ID != userID {
 			return CurrentSessionResponse{}, xerr.Unauthorized("Not authenticated")
 		}
-		return CurrentSessionResponse{AccountID: account.ID, EmailVerified: account.EmailVerified}, nil
+		settings, err := service.SecondFactorSettingsForAccount(ctx, account.ID)
+		if err != nil {
+			return CurrentSessionResponse{}, currentSessionError(err)
+		}
+		return CurrentSessionResponse{
+			AccountID: account.ID, EmailVerified: account.EmailVerified,
+			SecondFactorEnabled: settings.Enabled, SecondFactorMethod: settings.Provider,
+		}, nil
 	}).Description("Return the minimal identity for the current authenticated browser session").RequireAuth().Route(thttp.GET("/auth/session")).Resilient(action.ResilienceConfig{
 		Timeout: currentSessionActionTimeout,
 	}).Build()

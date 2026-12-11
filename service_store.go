@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -84,6 +86,27 @@ type serviceStoreOneTimeToken struct {
 
 func (serviceStoreOneTimeToken) TableName() string { return "auth_service_one_time_tokens" }
 
+type serviceStoreEmailMFAChallenge struct {
+	Digest      string    `gorm:"column:digest;primaryKey;type:char(64)"`
+	Subject     string    `gorm:"column:subject;not null;uniqueIndex:idx_auth_email_mfa_subject"`
+	AuthVersion uint64    `gorm:"column:auth_version;not null"`
+	Verifier    string    `gorm:"column:verifier;not null;type:varchar(64)"`
+	Attempts    int       `gorm:"column:attempts;not null;default:0"`
+	ExpiresAt   time.Time `gorm:"column:expires_at;not null;index:idx_auth_email_mfa_expiry"`
+}
+
+func (serviceStoreEmailMFAChallenge) TableName() string { return "auth_service_email_mfa_challenges" }
+
+type serviceStoreSecondFactorSetting struct {
+	Subject  string `gorm:"column:subject;primaryKey;type:varchar(36)"`
+	Provider string `gorm:"column:provider;primaryKey;type:varchar(32)"`
+	Enabled  bool   `gorm:"column:enabled;not null;default:false"`
+}
+
+func (serviceStoreSecondFactorSetting) TableName() string {
+	return "auth_service_second_factor_settings"
+}
+
 // ServiceStore adapts GORM persistence to the modern Service interfaces. It
 // deliberately does not migrate on construction; callers must invoke Migrate.
 type ServiceStore struct {
@@ -143,7 +166,7 @@ func (store *ServiceStore) CheckSchema(ctx context.Context) error {
 	}
 	migrator := store.db.WithContext(ctx).Migrator()
 	for _, table := range []string{
-		"auth_service_accounts", "auth_service_sessions", "auth_service_one_time_tokens",
+		"auth_service_accounts", "auth_service_sessions", "auth_service_one_time_tokens", "auth_service_email_mfa_challenges", "auth_service_second_factor_settings",
 	} {
 		if !migrator.HasTable(table) {
 			return fmt.Errorf("auth: service-store table %q is missing; run the explicit auth migration", table)
@@ -162,7 +185,7 @@ func MigrateServiceStore(ctx context.Context, db *gorm.DB) error {
 		return errors.New("auth: service-store migration requires a GORM database")
 	}
 	return db.WithContext(ctx).AutoMigrate(
-		&serviceStoreAccount{}, &serviceStoreSession{}, &serviceStoreOneTimeToken{},
+		&serviceStoreAccount{}, &serviceStoreSession{}, &serviceStoreOneTimeToken{}, &serviceStoreEmailMFAChallenge{}, &serviceStoreSecondFactorSetting{},
 	)
 }
 
@@ -292,7 +315,10 @@ func (store *ServiceStore) UpdatePasswordAndRevokeAuth(ctx context.Context, subj
 		if err := tx.Where("subject = ?", subject).Delete(&serviceStoreSession{}).Error; err != nil {
 			return err
 		}
-		return tx.Where("subject = ? AND purpose IN ?", subject, []string{passwordResetPurpose, emailVerificationPurpose}).Delete(&serviceStoreOneTimeToken{}).Error
+		if err := tx.Where("subject = ? AND purpose IN ?", subject, []string{passwordResetPurpose, emailVerificationPurpose}).Delete(&serviceStoreOneTimeToken{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("subject = ?", subject).Delete(&serviceStoreEmailMFAChallenge{}).Error
 	})
 }
 
@@ -321,6 +347,60 @@ func (store *ServiceStore) PasswordResetTokens() OneTimeTokens {
 // EmailVerificationTokens returns a store scoped to email-verification purpose.
 func (store *ServiceStore) EmailVerificationTokens() OneTimeTokens {
 	return OneTimeTokens{Store: serviceStoreTokenStore{owner: store, purpose: emailVerificationPurpose}}
+}
+
+// EmailMFAChallenges returns the durable challenge store used by the email
+// second-factor provider.
+func (store *ServiceStore) EmailMFAChallenges() EmailMFAChallengeStore { return store }
+
+func (store *ServiceStore) SecondFactorEnabled(ctx context.Context, subject, providerID string) (bool, error) {
+	if err := serviceStoreContextError(ctx); err != nil {
+		return false, err
+	}
+	if store == nil || subject == "" || !validSecondFactorProviderID(providerID) {
+		return false, ErrInvalidInput
+	}
+	var setting serviceStoreSecondFactorSetting
+	if err := store.query(ctx).Where("subject = ? AND provider = ?", subject, providerID).Take(&setting).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("auth: read second-factor setting: %w", err)
+	}
+	return setting.Enabled, nil
+}
+
+func (store *ServiceStore) SetSecondFactorEnabled(ctx context.Context, subject, providerID string, enabled bool) error {
+	if err := serviceStoreContextError(ctx); err != nil {
+		return err
+	}
+	if store == nil || subject == "" || !validSecondFactorProviderID(providerID) {
+		return ErrInvalidInput
+	}
+	return store.transaction(ctx, func(tx *gorm.DB, _ context.Context) error {
+		var account serviceStoreAccount
+		if err := tx.Where("id = ?", subject).Take(&account).Error; err != nil {
+			return serviceStoreReadError(err)
+		}
+		if enabled && providerID == emailField && !account.EmailVerified {
+			return ErrEmailNotVerified
+		}
+		setting := serviceStoreSecondFactorSetting{Subject: subject, Provider: providerID, Enabled: enabled}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "subject"}, {Name: "provider"}},
+			DoUpdates: clause.AssignmentColumns([]string{"enabled"}),
+		}).Create(&setting).Error; err != nil {
+			return err
+		}
+		if !enabled && providerID == emailField {
+			return tx.Where("subject = ?", subject).Delete(&serviceStoreEmailMFAChallenge{}).Error
+		}
+		return nil
+	})
+}
+
+func validSecondFactorProviderID(providerID string) bool {
+	return providerID != "" && len(providerID) <= 32 && strings.TrimSpace(providerID) == providerID
 }
 
 func (store *ServiceStore) EstablishBrowserSession(ctx context.Context, session BrowserSession) error {
@@ -541,6 +621,79 @@ func (tokens serviceStoreTokenStore) RevokeOneTimeToken(ctx context.Context, dig
 	return tokens.owner.query(ctx).Where("digest = ? AND purpose = ?", digest, tokens.purpose).Delete(&serviceStoreOneTimeToken{}).Error
 }
 
+func (store *ServiceStore) CreateEmailMFAChallenge(ctx context.Context, digest, subject string, authVersion uint64, verifier string, expiresAt time.Time) error {
+	if err := serviceStoreContextError(ctx); err != nil {
+		return err
+	}
+	if store == nil || subject == "" || len(digest) != sha256.Size*2 || !isLowerHex(digest) || len(verifier) != 43 || expiresAt.IsZero() {
+		return ErrInvalidInput
+	}
+	return store.transaction(ctx, func(tx *gorm.DB, _ context.Context) error {
+		if err := tx.Where("subject = ?", subject).Delete(&serviceStoreEmailMFAChallenge{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&serviceStoreEmailMFAChallenge{
+			Digest: digest, Subject: subject, AuthVersion: authVersion,
+			Verifier: verifier, ExpiresAt: expiresAt,
+		}).Error
+	})
+}
+
+func (store *ServiceStore) ConsumeEmailMFAChallenge(ctx context.Context, digest, verifier string, now time.Time, maxAttempts int) (subject string, authVersion uint64, consumeErr error) {
+	if err := serviceStoreContextError(ctx); err != nil {
+		return "", 0, err
+	}
+	if store == nil || len(digest) != sha256.Size*2 || !isLowerHex(digest) || len(verifier) != 43 || now.IsZero() || maxAttempts < 1 {
+		return "", 0, ErrInvalidSecondFactor
+	}
+	var invalid error
+	consumeErr = store.transaction(ctx, func(tx *gorm.DB, _ context.Context) error {
+		var row serviceStoreEmailMFAChallenge
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("digest = ? AND expires_at > ?", digest, now).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				invalid = ErrInvalidSecondFactor
+				return nil
+			}
+			return err
+		}
+		if row.Attempts >= maxAttempts || subtle.ConstantTimeCompare([]byte(row.Verifier), []byte(verifier)) != 1 {
+			invalid = ErrInvalidSecondFactor
+			if row.Attempts+1 >= maxAttempts {
+				return tx.Delete(&row).Error
+			}
+			return tx.Model(&row).Update("attempts", row.Attempts+1).Error
+		}
+		deleted := tx.Where("digest = ? AND expires_at > ?", digest, now).Delete(&serviceStoreEmailMFAChallenge{})
+		if deleted.Error != nil {
+			return deleted.Error
+		}
+		if deleted.RowsAffected != 1 {
+			invalid = ErrInvalidSecondFactor
+			return nil
+		}
+		subject, authVersion = row.Subject, row.AuthVersion
+		return nil
+	})
+	if consumeErr != nil {
+		return "", 0, consumeErr
+	}
+	if invalid != nil {
+		return "", 0, invalid
+	}
+	return subject, authVersion, nil
+}
+
+func (store *ServiceStore) RevokeEmailMFAChallenge(ctx context.Context, digest string) error {
+	if err := serviceStoreContextError(ctx); err != nil {
+		return err
+	}
+	if store == nil || len(digest) != sha256.Size*2 || !isLowerHex(digest) {
+		return ErrInvalidInput
+	}
+	return store.query(ctx).Where("digest = ?", digest).Delete(&serviceStoreEmailMFAChallenge{}).Error
+}
+
 func (store *ServiceStore) query(ctx context.Context) *gorm.DB {
 	if ctx != nil {
 		if tx, ok := ctx.Value(serviceStoreContextKey{}).(*gorm.DB); ok && tx != nil {
@@ -604,4 +757,5 @@ var (
 	_ AuthenticatedProviderIdentityLinker = (*ServiceStore)(nil)
 	_ OneTimeTokenStore                   = serviceStoreTokenStore{}
 	_ OneTimeTokenRevoker                 = serviceStoreTokenStore{}
+	_ EmailMFAChallengeStore              = (*ServiceStore)(nil)
 )

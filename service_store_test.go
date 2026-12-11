@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -367,6 +368,56 @@ func TestServiceStoreAbsoluteSessionExpiryAndMissingExchange(t *testing.T) {
 	}
 }
 
+func TestServiceStoreSecondFactorSettingsAreOptInAndProviderKeyed(t *testing.T) {
+	ctx := context.Background()
+	_, store := newServiceStoreTest(t, defaultServiceStoreTestConfig())
+	migrateServiceStoreTest(t, store)
+	account := createServiceStoreTestAccount(t, store, "mfa-settings@example.test", "mfa.settings", false)
+
+	enabled, err := store.SecondFactorEnabled(ctx, account.ID, emailField)
+	if err != nil || enabled {
+		t.Fatalf("missing email MFA setting = (%t, %v), want disabled", enabled, err)
+	}
+	if err := store.SetSecondFactorEnabled(ctx, account.ID, emailField, true); !errors.Is(err, ErrEmailNotVerified) {
+		t.Fatalf("enable email MFA before verification = %v, want ErrEmailNotVerified", err)
+	}
+	if err := store.MarkEmailVerified(ctx, account.ID); err != nil {
+		t.Fatalf("MarkEmailVerified(): %v", err)
+	}
+	if err := store.SetSecondFactorEnabled(ctx, account.ID, emailField, true); err != nil {
+		t.Fatalf("enable email MFA: %v", err)
+	}
+	if err := store.SetSecondFactorEnabled(ctx, account.ID, "future-sms", true); err != nil {
+		t.Fatalf("enable a distinct provider setting: %v", err)
+	}
+	for provider, want := range map[string]bool{emailField: true, "future-sms": true, "future-app": false} {
+		got, err := store.SecondFactorEnabled(ctx, account.ID, provider)
+		if err != nil || got != want {
+			t.Errorf("SecondFactorEnabled(%q) = (%t, %v), want (%t, nil)", provider, got, err, want)
+		}
+	}
+
+	token, err := NewOpaqueToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateEmailMFAChallenge(ctx, TokenDigest(token.Value), account.ID, account.AuthVersion, strings.Repeat("v", 43), time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create pending email MFA challenge: %v", err)
+	}
+	if err := store.SetSecondFactorEnabled(ctx, account.ID, emailField, false); err != nil {
+		t.Fatalf("disable email MFA: %v", err)
+	}
+	if enabled, err := store.SecondFactorEnabled(ctx, account.ID, emailField); err != nil || enabled {
+		t.Fatalf("disabled email MFA setting = (%t, %v), want disabled", enabled, err)
+	}
+	if enabled, err := store.SecondFactorEnabled(ctx, account.ID, "future-sms"); err != nil || !enabled {
+		t.Fatalf("disabling email MFA changed another provider = (%t, %v), want enabled", enabled, err)
+	}
+	if _, _, err := store.ConsumeEmailMFAChallenge(ctx, TokenDigest(token.Value), strings.Repeat("v", 43), time.Now(), emailMFACodeMaxAttempts); !errors.Is(err, ErrInvalidSecondFactor) {
+		t.Fatalf("pending challenge survived email MFA disable: %v", err)
+	}
+}
+
 func TestServiceStorePasswordResetRevokesSessionAndTokens(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	config := defaultServiceStoreTestConfig()
@@ -379,6 +430,14 @@ func TestServiceStorePasswordResetRevokesSessionAndTokens(t *testing.T) {
 	resetValue, err := resetTokens.Issue(context.Background(), account.ID, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
+	}
+	mfaToken, err := NewOpaqueToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mfaChallenges := store.EmailMFAChallenges()
+	if err := mfaChallenges.CreateEmailMFAChallenge(context.Background(), TokenDigest(mfaToken.Value), account.ID, account.AuthVersion, strings.Repeat("v", 43), now.Add(time.Hour)); err != nil {
+		t.Fatalf("create pending MFA challenge: %v", err)
 	}
 	verifyValue, err := verifyTokens.Issue(context.Background(), account.ID, now.Add(time.Hour))
 	if err != nil {
@@ -419,6 +478,9 @@ func TestServiceStorePasswordResetRevokesSessionAndTokens(t *testing.T) {
 	}
 	if err := resetTokens.Consume(context.Background(), outstandingResetValue, now, func(context.Context, string) error { return nil }); !errors.Is(err, ErrInvalidOneTimeToken) {
 		t.Errorf("outstanding reset token survived password reset: %v", err)
+	}
+	if _, _, err := mfaChallenges.ConsumeEmailMFAChallenge(context.Background(), TokenDigest(mfaToken.Value), strings.Repeat("v", 43), now, emailMFACodeMaxAttempts); !errors.Is(err, ErrInvalidSecondFactor) {
+		t.Errorf("pending MFA challenge survived password reset: %v", err)
 	}
 	activeRequest := requestWithCookie(sessionCookie)
 	if _, active, err := store.CurrentBrowserSession(WithHTTPExchange(activeRequest.Context(), activeRequest, httptest.NewRecorder())); err != nil || active {

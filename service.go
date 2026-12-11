@@ -35,6 +35,8 @@ var (
 	ErrAccountLinkRequired      = errors.New("sign in to the existing account to link this provider")
 	ErrInvalidDesktopAuth       = errors.New("invalid or expired desktop authorization")
 	ErrVerificationModeUnset    = errors.New("host email verification mode must be explicitly configured")
+	ErrInvalidSecondFactor      = errors.New("invalid or expired second-factor challenge")
+	ErrSecondFactorUnavailable  = errors.New("second-factor authentication is unavailable")
 )
 
 // EmailVerificationMode is a host-selected policy. There is intentionally no
@@ -124,17 +126,64 @@ type AuthEmail struct {
 	Kind      string
 	To        string
 	Token     string
+	Code      string
 	ExpiresAt time.Time
 }
 
 const (
 	EmailPasswordReset = "password_reset"
 	EmailVerifyAddress = "email_verification"
+	EmailLoginCode     = "login_code"
 )
 
 // EmailSender is implemented by the host's mailer/template adapter.
 type EmailSender interface {
 	SendAuthEmail(ctx context.Context, message AuthEmail) error
+}
+
+// SecondFactorChallenge is the short-lived continuation returned after a
+// password is verified. The token is not an authenticated session; a provider
+// must still verify its factor response before the service creates a session.
+type SecondFactorChallenge struct {
+	Token  string
+	Method string
+	Hint   string
+}
+
+// SecondFactorProof identifies the account and credential version validated by
+// a provider. The service re-reads the account and rejects stale proofs.
+type SecondFactorProof struct {
+	Subject     string
+	AuthVersion uint64
+}
+
+// SecondFactorProvider is the extension point for email, SMS, authenticator,
+// or other login factors. Each provider owns its challenge storage and delivery.
+type SecondFactorProvider interface {
+	ID() string
+	Challenge(ctx context.Context, account Account) (SecondFactorChallenge, error)
+	Verify(ctx context.Context, token, response string) (SecondFactorProof, error)
+}
+
+// SecondFactorSettingsStore persists a per-account preference keyed by provider
+// ID. An absent preference must mean disabled so factors remain opt-in.
+type SecondFactorSettingsStore interface {
+	SecondFactorEnabled(ctx context.Context, subject, providerID string) (bool, error)
+	SetSecondFactorEnabled(ctx context.Context, subject, providerID string, enabled bool) error
+}
+
+// SecondFactorSettings is the current account's setting for the configured
+// provider. Provider IDs keep the preference extensible to future channels.
+type SecondFactorSettings struct {
+	Provider string
+	Enabled  bool
+}
+
+// PasswordLoginResult tells the host whether password verification completed
+// login or started a second-factor step.
+type PasswordLoginResult struct {
+	Authenticated bool
+	Challenge     *SecondFactorChallenge
 }
 
 // OAuthStateStore persists a digest-keyed, short-lived login attempt, including
@@ -209,6 +258,8 @@ type ServiceConfig struct {
 	BrowserSessions        BrowserSessionHost
 	BrowserSessionLifetime BrowserSessionLifetime
 	Emails                 EmailSender
+	SecondFactor           SecondFactorProvider
+	SecondFactorSettings   SecondFactorSettingsStore
 	PasswordResetTokens    OneTimeTokens
 	EmailVerifyTokens      OneTimeTokens
 	OAuthStates            OAuthStateStore
@@ -258,6 +309,12 @@ func NewService(config ServiceConfig) (*Service, error) {
 		providers[name] = provider
 	}
 	config.OAuthProviders = providers
+	if config.SecondFactor != nil && strings.TrimSpace(config.SecondFactor.ID()) == "" {
+		return nil, errors.New("auth: second-factor provider ID is required")
+	}
+	if config.SecondFactor != nil && config.SecondFactorSettings == nil {
+		return nil, errors.New("auth: second-factor provider requires a per-account settings store")
+	}
 	return &Service{config: config}, nil
 }
 
@@ -344,6 +401,102 @@ func (s *Service) AuthenticatePassword(ctx context.Context, identifier, password
 		return Account{}, ErrEmailNotVerified
 	}
 	return account, nil
+}
+
+// LoginWithPassword verifies the password and starts the configured factor only
+// when the account has opted in; otherwise it establishes the browser session.
+func (s *Service) LoginWithPassword(ctx context.Context, identifier, password string) (PasswordLoginResult, error) {
+	account, err := s.AuthenticatePassword(ctx, identifier, password)
+	if err != nil {
+		return PasswordLoginResult{}, err
+	}
+	if s.config.SecondFactor != nil {
+		enabled, err := s.config.SecondFactorSettings.SecondFactorEnabled(ctx, account.ID, s.config.SecondFactor.ID())
+		if err != nil {
+			return PasswordLoginResult{}, fmt.Errorf("auth: load second-factor preference: %w", err)
+		}
+		if enabled {
+			challenge, challengeErr := s.config.SecondFactor.Challenge(ctx, account)
+			if challengeErr != nil {
+				return PasswordLoginResult{}, fmt.Errorf("auth: start second-factor challenge: %w", challengeErr)
+			}
+			if challenge.Token == "" || challenge.Method == "" || challenge.Method != s.config.SecondFactor.ID() {
+				return PasswordLoginResult{}, ErrSecondFactorUnavailable
+			}
+			return PasswordLoginResult{Challenge: &challenge}, nil
+		}
+	}
+	if err := s.StartBrowserSession(ctx, account); err != nil {
+		return PasswordLoginResult{}, err
+	}
+	return PasswordLoginResult{Authenticated: true}, nil
+}
+
+// CompleteSecondFactorLogin verifies a challenge and creates a browser session
+// only for the same account credential version that began the challenge.
+func (s *Service) CompleteSecondFactorLogin(ctx context.Context, token, response string) error {
+	if s == nil || s.config.SecondFactor == nil || s.config.SecondFactorSettings == nil {
+		return ErrSecondFactorUnavailable
+	}
+	proof, err := s.config.SecondFactor.Verify(ctx, token, response)
+	if err != nil {
+		return fmt.Errorf("auth: verify second-factor challenge: %w", err)
+	}
+	if proof.Subject == "" {
+		return ErrInvalidSecondFactor
+	}
+	account, err := s.config.Accounts.FindByID(ctx, proof.Subject)
+	if err != nil {
+		return fmt.Errorf("auth: load second-factor account: %w", err)
+	}
+	if account.AuthVersion != proof.AuthVersion {
+		return ErrInvalidSecondFactor
+	}
+	enabled, err := s.config.SecondFactorSettings.SecondFactorEnabled(ctx, proof.Subject, s.config.SecondFactor.ID())
+	if err != nil {
+		return fmt.Errorf("auth: recheck second-factor preference: %w", err)
+	}
+	if !enabled {
+		return ErrInvalidSecondFactor
+	}
+	return s.StartBrowserSession(ctx, account)
+}
+
+// SecondFactorSettingsForAccount returns the configured provider's preference
+// for a trusted account ID. A service without a configured factor reports no
+// enabled factor, preserving password-only login.
+func (s *Service) SecondFactorSettingsForAccount(ctx context.Context, subject string) (SecondFactorSettings, error) {
+	if s == nil {
+		return SecondFactorSettings{}, ErrSecondFactorUnavailable
+	}
+	if subject == "" {
+		return SecondFactorSettings{}, ErrInvalidInput
+	}
+	if s.config.SecondFactor == nil {
+		return SecondFactorSettings{}, nil
+	}
+	if s.config.SecondFactorSettings == nil {
+		return SecondFactorSettings{}, ErrSecondFactorUnavailable
+	}
+	providerID := s.config.SecondFactor.ID()
+	enabled, err := s.config.SecondFactorSettings.SecondFactorEnabled(ctx, subject, providerID)
+	if err != nil {
+		return SecondFactorSettings{}, fmt.Errorf("auth: load second-factor preference: %w", err)
+	}
+	return SecondFactorSettings{Provider: providerID, Enabled: enabled}, nil
+}
+
+// SetSecondFactorEnabled changes the preference for the configured provider.
+// Persistence adapters enforce provider-specific eligibility, such as a verified
+// email address for the email-code provider.
+func (s *Service) SetSecondFactorEnabled(ctx context.Context, subject string, enabled bool) error {
+	if s == nil || s.config.SecondFactor == nil || s.config.SecondFactorSettings == nil {
+		return ErrSecondFactorUnavailable
+	}
+	if subject == "" {
+		return ErrInvalidInput
+	}
+	return s.config.SecondFactorSettings.SetSecondFactorEnabled(ctx, subject, s.config.SecondFactor.ID(), enabled)
 }
 
 // StartBrowserSession delegates cookie policy, session-ID rotation, CSRF,

@@ -3,6 +3,7 @@ package nexssflow
 import (
 	"context"
 	"crypto/tls"
+	"embed"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	texttemplate "text/template"
 	"time"
 
 	"github.com/nexssp/auth"
@@ -64,6 +66,9 @@ type smtpAuthEmailSender struct {
 	renderer *authEmailRenderer
 	delivery AuthEmailDelivery
 }
+
+//go:embed templates/email_login_code.tmpl
+var authEmailTemplates embed.FS
 
 // NewSMTPAuthEmailDelivery creates an SMTP delivery adapter. Plain SMTP is
 // intentionally restricted to loopback hosts for local Mailpit development.
@@ -182,20 +187,35 @@ func (renderer *authEmailRenderer) render(message auth.AuthEmail) (renderedAuthE
 	if err != nil || to.Address == "" || strings.ContainsAny(message.To, "\r\n\x00") {
 		return renderedAuthEmail{}, errors.New("authentication email recipient is invalid")
 	}
-	if message.Token == "" || len(message.Token) > 512 || strings.ContainsAny(message.Token, "\r\n\x00") || message.ExpiresAt.IsZero() {
-		return renderedAuthEmail{}, errors.New("authentication email token is invalid")
-	}
-	var path, subject, description string
+	var subject, body string
 	switch message.Kind {
 	case auth.EmailPasswordReset:
-		path, subject, description = "/reset-password", "Reset your NFlow password", "Use this one-time link to choose a new password:"
+		if !validAuthEmailToken(message.Token) || message.ExpiresAt.IsZero() {
+			return renderedAuthEmail{}, errors.New("authentication email token is invalid")
+		}
+		link := renderer.baseOrigin + "/reset-password#token=" + url.QueryEscape(message.Token)
+		subject = "Reset your NFlow password"
+		body = "Use this one-time link to choose a new password:\n\n" + link + "\n\nThis link expires at " + message.ExpiresAt.UTC().Format(time.RFC3339) + ". If you did not request this, you can ignore this message.\n"
 	case auth.EmailVerifyAddress:
-		path, subject, description = "/verify-email", "Verify your NFlow email address", "Use this one-time link to verify your email address:"
+		if !validAuthEmailToken(message.Token) || message.ExpiresAt.IsZero() {
+			return renderedAuthEmail{}, errors.New("authentication email token is invalid")
+		}
+		link := renderer.baseOrigin + "/verify-email#token=" + url.QueryEscape(message.Token)
+		subject = "Verify your NFlow email address"
+		body = "Use this one-time link to verify your email address:\n\n" + link + "\n\nThis link expires at " + message.ExpiresAt.UTC().Format(time.RFC3339) + ". If you did not request this, you can ignore this message.\n"
+	case auth.EmailLoginCode:
+		if !isSixDigitAuthEmailCode(message.Code) || message.ExpiresAt.IsZero() {
+			return renderedAuthEmail{}, errors.New("authentication email code is invalid")
+		}
+		var err error
+		body, err = renderAuthEmailLoginCode(message.Code, message.ExpiresAt)
+		if err != nil {
+			return renderedAuthEmail{}, err
+		}
+		subject = "Your sign-in code"
 	default:
 		return renderedAuthEmail{}, errors.New("unsupported authentication email kind")
 	}
-	link := renderer.baseOrigin + path + "#token=" + url.QueryEscape(message.Token)
-	body := description + "\n\n" + link + "\n\nThis link expires at " + message.ExpiresAt.UTC().Format(time.RFC3339) + ". If you did not request this, you can ignore this message.\n"
 	mimeMessage := "From: " + renderer.from.String() + "\r\n" +
 		"To: " + to.String() + "\r\n" +
 		"Subject: " + mime.QEncoding.Encode("UTF-8", subject) + "\r\n" +
@@ -204,6 +224,41 @@ func (renderer *authEmailRenderer) render(message auth.AuthEmail) (renderedAuthE
 		"Content-Type: text/plain; charset=UTF-8\r\n" +
 		"Content-Transfer-Encoding: 8bit\r\n\r\n" + strings.ReplaceAll(body, "\n", "\r\n")
 	return renderedAuthEmail{from: renderer.from.Address, to: to.Address, mime: []byte(mimeMessage)}, nil
+}
+
+func validAuthEmailToken(token string) bool {
+	return token != "" && len(token) <= 512 && !strings.ContainsAny(token, "\r\n\x00")
+}
+
+func isSixDigitAuthEmailCode(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for _, digit := range code {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func renderAuthEmailLoginCode(code string, expiresAt time.Time) (string, error) {
+	content, err := authEmailTemplates.ReadFile("templates/email_login_code.tmpl")
+	if err != nil {
+		return "", fmt.Errorf("read authentication email template: %w", err)
+	}
+	template, err := texttemplate.New("email_login_code").Parse(string(content))
+	if err != nil {
+		return "", fmt.Errorf("parse authentication email template: %w", err)
+	}
+	var body strings.Builder
+	if err := template.Execute(&body, struct {
+		Code      string
+		ExpiresAt string
+	}{Code: code, ExpiresAt: expiresAt.UTC().Format(time.RFC3339)}); err != nil {
+		return "", fmt.Errorf("render authentication email template: %w", err)
+	}
+	return body.String(), nil
 }
 
 func (delivery *smtpEmailDelivery) Deliver(ctx context.Context, from, to string, message []byte) error {

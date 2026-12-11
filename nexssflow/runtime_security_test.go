@@ -29,6 +29,7 @@ func testHostRuntimeConfig() hostRuntimeConfig {
 		publicOrigin:        "https://accounts.example.test",
 		turnstileSecret:     "turnstile-secret",
 		turnstileHostname:   "accounts.example.test",
+		mfaPepper:           []byte(strings.Repeat("m", 32)),
 		emailVerification:   "required",
 		registrationEnabled: true,
 		termsRequired:       true,
@@ -50,6 +51,23 @@ func testHostRuntimeConfig() hostRuntimeConfig {
 	}
 }
 
+func TestAuthOperationForRequestMapsMFAEndpoints(t *testing.T) {
+	for _, test := range []struct {
+		method string
+		path   string
+		want   auth.BoundaryOperation
+	}{
+		{method: http.MethodPost, path: "/auth/login/mfa", want: auth.BoundaryMFAVerify},
+		{method: http.MethodPut, path: "/auth/mfa/settings", want: auth.BoundaryMFASettings},
+	} {
+		request := httptest.NewRequestWithContext(t.Context(), test.method, test.path, http.NoBody)
+		got, ok := authOperationForRequest(request)
+		if !ok || got != test.want {
+			t.Errorf("authOperationForRequest(%s %s) = (%q, %t), want (%q, true)", test.method, test.path, got, ok, test.want)
+		}
+	}
+}
+
 func TestValidateHostRuntimeConfigRequiresProductionTransportSecurity(t *testing.T) {
 	config := testHostRuntimeConfig()
 	if err := validateHostRuntimeConfig(config); err != nil {
@@ -68,6 +86,7 @@ func TestValidateHostRuntimeConfigRequiresProductionTransportSecurity(t *testing
 		{"non-host-only session cookie", func(config *hostRuntimeConfig) { config.sessionCookieName = "session" }},
 		{"session and CSRF cookies share a name", func(config *hostRuntimeConfig) { config.sessionCookieName = config.csrfCookieName }},
 		{"mismatched Turnstile hostname", func(config *hostRuntimeConfig) { config.turnstileHostname = "other.example.test" }},
+		{"short MFA pepper", func(config *hostRuntimeConfig) { config.mfaPepper = []byte(strings.Repeat("m", 31)) }},
 		{"idle lifetime longer than absolute", func(config *hostRuntimeConfig) { config.sessionIdleLife = 31 * 24 * time.Hour }},
 		{"SMTP port and TLS mode mismatch", func(config *hostRuntimeConfig) { config.smtpPort = 465 }},
 	}

@@ -39,7 +39,13 @@ func Bundle(opts map[string]string) compiler.Bundle {
 			"auth.register", "Register a password account using host-owned policy and a host-established browser session", newRegisterAction,
 		),
 		runtimeAction[loginRequest, loginResponse](
-			"auth.login", "Authenticate with a password and establish a host-owned browser session", newLoginAction,
+			"auth.login", "Authenticate with a password and begin a host-owned second-factor login", newLoginAction,
+		),
+		runtimeAction[mfaVerifyRequest, mfaVerifyResponse](
+			"auth.login_mfa", "Verify a second-factor challenge and establish a host-owned browser session", newMFAVerifyAction,
+		),
+		runtimeAction[secondFactorSettingsRequest, secondFactorSettingsResponse](
+			"auth.second_factor_settings_set", "Enable or disable the current account's configured second-factor method", newSetSecondFactorAction,
 		),
 		runtimeAction[logoutRequest, logoutResponse](
 			"auth.logout", "End the current host-owned browser session", newLogoutAction,
@@ -106,6 +112,8 @@ func newBundle(service *auth.Service, boundary ActionBoundary) compiler.Bundle {
 		actions = append(actions,
 			newRegisterAction(service, boundary),
 			newLoginAction(service, boundary),
+			newMFAVerifyAction(service, boundary),
+			newSetSecondFactorAction(service, boundary),
 			newLogoutAction(service, boundary),
 			newPasswordForgotAction(service, boundary),
 			newPasswordResetAction(service, boundary),

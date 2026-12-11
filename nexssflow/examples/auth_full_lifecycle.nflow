@@ -45,6 +45,21 @@
 }
 @schema login_response {
   authenticated! bool
+  challenge_required! bool
+  challenge_method string
+  challenge_hint string
+  credential_type! string
+}
+
+@schema login_mfa_credentials {
+  code! string
+  turnstile_token! string
+}
+@schema login_mfa_request {
+  credentials! login_mfa_credentials
+}
+@schema login_mfa_response {
+  authenticated! bool
   credential_type! string
 }
 
@@ -97,6 +112,8 @@
 @schema current_session_response {
   account_id! string
   email_verified! bool
+  second_factor_enabled! bool
+  second_factor_method string
 }
 
 @pipeline auth_register
@@ -118,6 +135,14 @@
   auth.login(
     identifier: .credentials.identifier,
     password: .credentials.password,
+    turnstile_token: .credentials.turnstile_token
+  )
+@end
+@pipeline auth_login_mfa
+  :request-schema=!login_mfa_request
+  :response-schema=!login_mfa_response
+  auth.login_mfa(
+    code: .credentials.code,
     turnstile_token: .credentials.turnstile_token
   )
 @end
@@ -171,6 +196,8 @@
       -> pipeline.auth_register(credentials: .credentials),
     "login"
       -> pipeline.auth_login(credentials: .credentials),
+    "login_mfa"
+      -> pipeline.auth_login_mfa(credentials: .credentials),
     "logout"
       -> pipeline.auth_logout(),
     "password_forgot"

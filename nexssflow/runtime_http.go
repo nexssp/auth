@@ -79,6 +79,10 @@ func authOperationForRequest(request *http.Request) (auth.BoundaryOperation, boo
 	switch request.Method + " " + request.URL.EscapedPath() {
 	case "POST /auth/login":
 		return auth.BoundaryLogin, true
+	case "POST /auth/login/mfa":
+		return auth.BoundaryMFAVerify, true
+	case "PUT /auth/mfa/settings":
+		return auth.BoundaryMFASettings, true
 	case "POST /auth/register":
 		return auth.BoundaryRegister, true
 	case "POST /auth/logout":

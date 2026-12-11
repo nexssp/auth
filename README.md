@@ -12,7 +12,7 @@
 - Google, GitHub, Apple, and Facebook provider adapters. Facebook uses a manually built OIDC/PKCE flow that Meta currently labels as testing; see [provider limitations](PROVIDERS.md).
 - Explicit account linking: matching email alone never links a provider identity.
 - Guarded `net/http` routes, the `auth.current_session` Kernel action, Transport route bindings, and an explicitly registered `nexssflow` bundle.
-- Eight importable Flow routes in [`nexssflow/nflows/auth.nflow`](nexssflow/nflows/auth.nflow). Flow hosts supply per-request auth dependencies, trusted identity, and the HTTP request/response exchange; the raw `HTTPHandler` attaches its exchange automatically. See the [Flow integration guide](nexssflow/README.md).
+- Ten importable Flow routes in [`nexssflow/nflows/auth.nflow`](nexssflow/nflows/auth.nflow), including per-account second-factor settings and email-code verification. Email MFA is disabled by default; an account can enable it after verifying its email. The NFlow host runtime sends six-digit one-time codes, and Flow hosts supply per-request auth dependencies, trusted identity, and the HTTP request/response exchange. See the [Flow integration guide](nexssflow/README.md).
 
 ## Host responsibilities
 
