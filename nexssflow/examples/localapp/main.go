@@ -594,7 +594,11 @@ func (app *localApp) runFlow(sourcePath string, input map[string]any) http.Handl
 
 		// Identity and authorization are injected from the validated host session and app-owned grants.
 		trusted := transport.WithHTTPExchange(request.Context(), request, writer)
-		trusted = xctx.WithUserID(trusted, account.ID)
+		trusted, err = nexssflow.WithResolvedBrowserSession(trusted, account.ID)
+		if err != nil {
+			writeJSON(writer, http.StatusInternalServerError, map[string]string{jsonErrorKey: "host auth wiring is unavailable"})
+			return
+		}
 		policy := app.grants.get(account.ID)
 		trusted = xctx.WithRoles(trusted, policy.roles)
 		trusted = xctx.WithPermissions(trusted, policy.permissions)

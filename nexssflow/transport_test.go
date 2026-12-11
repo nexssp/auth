@@ -52,7 +52,30 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listenerCtx = thttpflow.WithRuntimeConfig(listenerCtx, thttpflow.RuntimeConfig{Addr: address})
+	testAuthMiddleware := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			ctx := auth.WithHTTPExchange(request.Context(), request, writer)
+			account, authenticated, lookupErr := service.CurrentBrowserAccount(ctx)
+			if lookupErr != nil {
+				http.Error(writer, "test Auth session lookup failed", http.StatusInternalServerError)
+				return
+			}
+			userID := ""
+			if authenticated {
+				userID = account.ID
+			}
+			prepared := withAuthHTTPMiddlewareContext(request.WithContext(ctx), userID)
+			prepared, prepareErr := withRuntimeDependenciesOnRequest(prepared, service, boundary)
+			if prepareErr != nil {
+				http.Error(writer, "test Auth middleware setup failed", http.StatusInternalServerError)
+				return
+			}
+			next.ServeHTTP(writer, prepared)
+		})
+	}
+	listenerCtx = thttpflow.WithRuntimeConfig(listenerCtx, thttpflow.RuntimeConfig{
+		Addr: address, Middlewares: []func(http.Handler) http.Handler{testAuthMiddleware},
+	})
 	ctx, cancel := context.WithCancel(listenerCtx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -205,7 +228,9 @@ func TestImportedAuthRoutesUseStandardTransportListener(t *testing.T) {
 func TestAuthRuntimeValidationPrecedesListenerBinding(t *testing.T) {
 	bundle := Bundle(nil)
 	bundle.Alias = "auth"
-	config, err := runner.BuildConfig(append(native.Bundles(), bundle, thttpflow.Bundle(nil)))
+	config, err := runner.BuildConfig(append(native.Bundles(), bundle, thttpflow.Bundle(map[string]string{
+		"middleware_providers": "nexss-auth",
+	})))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +239,7 @@ func TestAuthRuntimeValidationPrecedesListenerBinding(t *testing.T) {
 	defer cancel()
 	ctx = thttpflow.WithRuntimeConfig(ctx, thttpflow.RuntimeConfig{Addr: address})
 	_, err = runner.Execute(ctx, config, "@include auth:nflows/auth.nflow AS auth_api\nthttp.listen", "auth_startup_validation_test.nflow", nil)
-	if err == nil || !strings.Contains(err.Error(), "attach host Auth runtime dependencies") {
+	if err == nil || !strings.Contains(err.Error(), "not initialized") {
 		t.Fatalf("runner startup without Auth dependencies error = %v", err)
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
@@ -223,6 +248,21 @@ func TestAuthRuntimeValidationPrecedesListenerBinding(t *testing.T) {
 	}
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAuthRuntimeInitializeRunsBeforeListenerAndValidatesEnvironment(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	bundle := Bundle(nil)
+	bundle.Alias = "auth"
+	config, err := runner.BuildConfig(append(native.Bundles(), bundle, thttpflow.Bundle(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "@include auth:nflows/auth.nflow AS auth_api\nauth.runtime.initialize()"
+	_, err = runner.Execute(context.Background(), config, source, "auth_runtime_initialize_test.nflow", nil)
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") || strings.Contains(err.Error(), "attach host Auth runtime dependencies") {
+		t.Fatalf("runtime initialization error = %v, want DATABASE_URL validation after provider-scope resolution", err)
 	}
 }
 

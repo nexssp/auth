@@ -22,7 +22,11 @@ const (
 	smtpTLSModeImplicit = "implicit"
 )
 
-type runtimeDependenciesKey struct{}
+type (
+	runtimeDependenciesKey       struct{}
+	authHTTPMiddlewareAppliedKey struct{}
+	browserSessionResolvedKey    struct{}
+)
 
 type runtimeDependencies struct {
 	service  *auth.Service
@@ -31,17 +35,43 @@ type runtimeDependencies struct {
 
 // WithRuntimeDependencies adds the host-owned auth service and Flow action
 // boundary to the context for one Flow execution. For HTTP routes, call it from
-// the host middleware so each request receives its own trusted dependencies.
+// host middleware after resolving the browser session with WithResolvedBrowserSession.
 func WithRuntimeDependencies(ctx context.Context, service *auth.Service, boundary ActionBoundary) (context.Context, error) {
 	if ctx == nil {
 		return nil, errors.New("nexssflow: runtime context is required")
 	}
-	if service == nil || boundary == nil {
-		return nil, errors.New("nexssflow: auth service and Flow action boundary are required")
+	dependencies, err := newRuntimeDependencies(service, boundary)
+	if err != nil {
+		return nil, err
 	}
-	return context.WithValue(ctx, runtimeDependenciesKey{}, runtimeDependencies{
-		service: service, boundary: boundary,
-	}), nil
+	return context.WithValue(ctx, runtimeDependenciesKey{}, dependencies), nil
+}
+
+// WithResolvedBrowserSession records the result of a trusted host's browser-session
+// lookup for an active HTTP exchange. Call it only after resolving the request's
+// session; userID must come from trusted server-side state, and an empty value
+// represents an anonymous request. This does not authenticate the request itself.
+func WithResolvedBrowserSession(ctx context.Context, userID string) (context.Context, error) {
+	if ctx == nil {
+		return nil, errors.New("nexssflow: host request context is required")
+	}
+	if _, hasHTTPExchange := transport.HTTPExchangeFromContext(ctx); !hasHTTPExchange {
+		return nil, errors.New("nexssflow: browser-session resolution requires an HTTP exchange")
+	}
+	return withResolvedBrowserSession(ctx, userID), nil
+}
+
+func withResolvedBrowserSession(ctx context.Context, userID string) context.Context {
+	ctx = xctx.WithUserID(ctx, userID)
+	ctx = context.WithValue(ctx, browserSessionResolvedKey{}, true)
+	return context.WithValue(ctx, authHTTPMiddlewareAppliedKey{}, true)
+}
+
+func newRuntimeDependencies(service *auth.Service, boundary ActionBoundary) (runtimeDependencies, error) {
+	if service == nil || boundary == nil {
+		return runtimeDependencies{}, errors.New("nexssflow: auth service and Flow action boundary are required")
+	}
+	return runtimeDependencies{service: service, boundary: boundary}, nil
 }
 
 // bridgeHTTPExchange adapts Transport's generic request-scoped exchange to the
@@ -58,23 +88,23 @@ func bridgeHTTPExchange(_ map[string]any, inner action.AnyAction) (action.AnyAct
 	}).Build(), nil
 }
 
-// bridgeAuthRuntimePipeline validates the host runtime for sources that include
-// Auth routes before a listener can bind. For HTTP dispatches it also resolves
-// the authenticated browser session into Kernel's trusted principal context.
+// bridgeAuthRuntimePipeline requires the host security middleware on imported
+// Auth routes and resolves the browser session into Kernel's trusted principal.
 func bridgeAuthRuntimePipeline(meta map[string]any, inner action.AnyAction) (action.AnyAction, error) {
 	if inner == nil {
 		return nil, errors.New("nexssflow: cannot bridge a nil pipeline action")
 	}
 	requiresAuthRuntime := sourceIncludesAuthRoutes(meta, make(map[string]struct{}))
 	return action.New("auth.runtime_context_bridge", func(ctx context.Context, request any) (any, error) {
-		if requiresAuthRuntime {
-			if _, err := runtimeDependenciesFromContext(ctx); err != nil {
-				return nil, fmt.Errorf("nexssflow: attach host Auth runtime dependencies: %w", err)
-			}
-		}
 		if exchange, ok := transport.HTTPExchangeFromContext(ctx); ok {
 			ctx = auth.WithHTTPExchange(ctx, exchange.Request, exchange.Response)
-			if dependencies, err := runtimeDependenciesFromContext(ctx); err == nil {
+			if requiresAuthRuntime {
+				if _, err := runtimeDependenciesFromContext(ctx); err != nil {
+					return nil, fmt.Errorf("nexssflow: host Auth runtime and HTTP middleware are required: %w", err)
+				}
+			}
+			dependencies, err := runtimeDependenciesFromContext(ctx)
+			if err == nil && !browserSessionResolved(ctx) {
 				account, authenticated, err := dependencies.service.CurrentBrowserAccount(ctx)
 				if err != nil {
 					return nil, xerr.Unavailable("Authentication session lookup failed")
@@ -109,21 +139,44 @@ func sourceIncludesAuthRoutes(meta map[string]any, visited map[string]struct{}) 
 	return false
 }
 
+func browserSessionResolved(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	resolved, _ := ctx.Value(browserSessionResolvedKey{}).(bool)
+	return resolved
+}
+
+func authHTTPMiddlewareApplied(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	applied, _ := ctx.Value(authHTTPMiddlewareAppliedKey{}).(bool)
+	return applied
+}
+
 func runtimeDependenciesFromContext(ctx context.Context) (runtimeDependencies, error) {
 	if ctx != nil {
+		if _, hasHTTPExchange := transport.HTTPExchangeFromContext(ctx); hasHTTPExchange && !authHTTPMiddlewareApplied(ctx) {
+			return runtimeDependencies{}, xerr.Unavailable("Auth HTTP middleware is required for HTTP requests")
+		}
 		if dependencies, ok := ctx.Value(runtimeDependenciesKey{}).(runtimeDependencies); ok && dependencies.service != nil && dependencies.boundary != nil {
 			return dependencies, nil
 		}
 		if registry, ok := contracts.ServiceRegistryFromContext(ctx); ok {
-			service, err := serviceFromRegistry[*auth.Service](registry, ServiceSlotService)
-			if err != nil {
-				return runtimeDependencies{}, err
+			service, serviceErr := serviceFromRegistry[*auth.Service](registry, ServiceSlotService)
+			boundary, boundaryErr := serviceFromRegistry[ActionBoundary](registry, ServiceSlotActionBoundary)
+			if serviceErr == nil && boundaryErr == nil {
+				return runtimeDependencies{service: service, boundary: boundary}, nil
 			}
-			boundary, err := serviceFromRegistry[ActionBoundary](registry, ServiceSlotActionBoundary)
-			if err != nil {
-				return runtimeDependencies{}, err
+		}
+		if scope, err := hostRuntimeScopeFromContext(ctx); err == nil {
+			runtime := scope.current()
+			if runtime != nil {
+				if runtime.ready() {
+					return runtimeDependencies{service: runtime.service, boundary: runtime.actionBoundary}, nil
+				}
 			}
-			return runtimeDependencies{service: service, boundary: boundary}, nil
 		}
 	}
 	return runtimeDependencies{}, xerr.Unavailable("Authentication runtime dependencies are unavailable")

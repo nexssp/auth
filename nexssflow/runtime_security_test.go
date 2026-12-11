@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexssp/kernel/xctx"
+
 	"github.com/nexssp/auth"
 )
 
@@ -64,6 +66,7 @@ func TestValidateHostRuntimeConfigRequiresProductionTransportSecurity(t *testing
 		{"remote Redis without TLS", func(config *hostRuntimeConfig) { config.redisURL = "redis://redis.example.test:6379/0" }},
 		{"non-HTTPS public origin", func(config *hostRuntimeConfig) { config.publicOrigin = "http://accounts.example.test" }},
 		{"non-host-only session cookie", func(config *hostRuntimeConfig) { config.sessionCookieName = "session" }},
+		{"session and CSRF cookies share a name", func(config *hostRuntimeConfig) { config.sessionCookieName = config.csrfCookieName }},
 		{"mismatched Turnstile hostname", func(config *hostRuntimeConfig) { config.turnstileHostname = "other.example.test" }},
 		{"idle lifetime longer than absolute", func(config *hostRuntimeConfig) { config.sessionIdleLife = 31 * 24 * time.Hour }},
 		{"SMTP port and TLS mode mismatch", func(config *hostRuntimeConfig) { config.smtpPort = 465 }},
@@ -76,6 +79,37 @@ func TestValidateHostRuntimeConfigRequiresProductionTransportSecurity(t *testing
 				t.Fatal("invalid production config accepted")
 			}
 		})
+	}
+}
+
+func TestHostHTTPMiddlewareRestoresAuthenticatedIdentityForRawHandlers(t *testing.T) {
+	account := auth.Account{ID: "raw-handler-account", Email: "raw-handler@example.test", Username: "raw-handler", AuthVersion: 7, EmailVerified: true}
+	sessions := &transportBrowserSessions{
+		cookie: "raw-handler-session", active: true,
+		session: auth.BrowserSession{Subject: account.ID, AuthVersion: account.AuthVersion, ExpiresAt: time.Now().Add(time.Hour)},
+	}
+	service, accounts := newTransportFlowTestService(t, sessions)
+	accounts.put(account)
+	runtime := &authHostRuntime{
+		config:  hostRuntimeConfig{publicOrigin: "https://accounts.example.test", sessionCookieName: "flow_session"},
+		service: service, actionBoundary: &transportFlowBoundary{},
+	}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://accounts.example.test/raw-handler", http.NoBody)
+	request.AddCookie(&http.Cookie{Name: "flow_session", Value: sessions.cookie, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	recorder := httptest.NewRecorder()
+	called := false
+	runtime.middleware(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		called = true
+		if got := xctx.UserIDFrom(request.Context()); got != account.ID {
+			t.Errorf("raw-handler user ID = %q, want %q", got, account.ID)
+		}
+		if !authHTTPMiddlewareApplied(request.Context()) || !browserSessionResolved(request.Context()) {
+			t.Error("host Auth middleware did not mark the request context")
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	})).ServeHTTP(recorder, request)
+	if !called || recorder.Code != http.StatusNoContent {
+		t.Fatalf("middleware response status=%d, downstream called=%v", recorder.Code, called)
 	}
 }
 

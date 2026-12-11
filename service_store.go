@@ -468,6 +468,7 @@ func (store *ServiceStore) EndBrowserSession(ctx context.Context) error {
 
 func (store *ServiceStore) sessionCookie(value string, expires, now time.Time) *http.Cookie {
 	maxAge := max(int(expires.Sub(now)/time.Second), 1)
+	//nolint:gosec // G124 cannot prove the constructor-enforced default; Secure is false only after explicit AllowInsecureCookies opt-in.
 	return &http.Cookie{
 		Name: store.config.SessionCookieName, Value: value, Path: "/",
 		Expires: expires, MaxAge: maxAge, HttpOnly: true,
@@ -476,6 +477,7 @@ func (store *ServiceStore) sessionCookie(value string, expires, now time.Time) *
 }
 
 func (store *ServiceStore) clearSessionCookie(response http.ResponseWriter) {
+	//nolint:gosec // The deletion cookie follows the same constructor-enforced Secure policy as sessionCookie.
 	http.SetCookie(response, &http.Cookie{
 		Name: store.config.SessionCookieName, Value: "", Path: "/",
 		Expires: time.Unix(1, 0), MaxAge: -1, HttpOnly: true,

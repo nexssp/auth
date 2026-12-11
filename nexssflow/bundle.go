@@ -25,8 +25,8 @@ const (
 var fixtures embed.FS
 
 // Bundle is the conventional Flow extension factory resolved by
-// `@require github.com/nexssp/auth`. When provider options are present, their
-// services are resolved per invocation and validated before a listener binds.
+// `@require github.com/nexssp/auth`. A bare require exposes the host runtime;
+// explicit provider options select the local development provider set.
 func Bundle(opts map[string]string) compiler.Bundle {
 	actions := []action.AnyAction{
 		runtimeAction[auth.CurrentSessionRequest, auth.CurrentSessionResponse](
@@ -58,6 +58,10 @@ func Bundle(opts map[string]string) compiler.Bundle {
 		),
 	}
 	actions = append(actions, apiKeyActions()...)
+	hasConfiguredProviders := opts != nil && opts["store"] != ""
+	if !hasConfiguredProviders {
+		actions = append(actions, hostRuntimeActions()...)
+	}
 	bundle := compiler.Bundle{
 		ID:           BundleID,
 		Libraries:    []action.Library{{Name: LibraryName, Actions: actions}},
@@ -65,7 +69,7 @@ func Bundle(opts map[string]string) compiler.Bundle {
 		ArgSchemas:   apiKeyArgSchemas(),
 		WrapPipeline: bridgeAuthRuntimePipeline,
 	}
-	if opts != nil && opts["store"] != "" {
+	if hasConfiguredProviders {
 		providers, required, err := runtimeProviderBundles(opts)
 		if err != nil {
 			providers = []contracts.ServiceProvider{invalidRuntimeConfigurationProvider(err)}
@@ -73,6 +77,8 @@ func Bundle(opts map[string]string) compiler.Bundle {
 		}
 		bundle.ServiceProviders = providers
 		bundle.RequiredServices = required
+	} else {
+		bundle.ServiceProviders = []contracts.ServiceProvider{hostRuntimeServiceProvider()}
 	}
 	return withAuthRoutesModule(bundle)
 }

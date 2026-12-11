@@ -18,8 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nexssp/kernel/xctx"
-
 	"github.com/nexssp/auth"
 )
 
@@ -110,36 +108,62 @@ func (runtime *authHostRuntime) middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		r, ok := runtime.prepareRequest(writer, r)
+		exchangeRequest := auth.RequestWithHTTPExchange(r, writer)
+		preparedRequest, ok := runtime.prepareRequest(writer, exchangeRequest)
 		if !ok {
 			return
 		}
 
-		ctx := auth.WithHTTPExchange(r.Context(), r, writer)
-		sessionCookie, unique := uniqueCookieValue(r, runtime.config.sessionCookieName)
+		sessionCookie, unique := uniqueCookieValue(preparedRequest, runtime.config.sessionCookieName)
 		if !unique {
 			writeAuthRuntimeError(writer, http.StatusBadRequest, "Duplicate session cookies were rejected.")
 			return
 		}
+		userID := ""
 		if sessionCookie != "" {
-			account, authenticated, err := runtime.service.CurrentBrowserAccount(ctx)
+			account, authenticated, err := resolveCurrentBrowserAccount(r.Context(), preparedRequest, writer, runtime.service)
 			if err != nil {
 				writeAuthRuntimeError(writer, http.StatusServiceUnavailable, "Authentication service is temporarily unavailable.")
 				return
 			}
 			if authenticated {
-				ctx = xctx.WithUserID(ctx, account.ID)
+				userID = account.ID
 			}
 		}
-		ctx, err := WithRuntimeDependencies(ctx, runtime.service, runtime.actionBoundary)
+		preparedRequest = withAuthHTTPMiddlewareContext(preparedRequest, userID)
+		preparedRequest, err := withRuntimeDependenciesOnRequest(preparedRequest, runtime.service, runtime.actionBoundary)
 		if err != nil {
 			writeAuthRuntimeError(writer, http.StatusServiceUnavailable, "Authentication service is temporarily unavailable.")
 			return
 		}
-		r = r.WithContext(ctx)
-		r = auth.RequestWithHTTPExchange(r, writer)
-		next.ServeHTTP(writer, r)
+		next.ServeHTTP(writer, preparedRequest)
 	})
+}
+
+func resolveCurrentBrowserAccount(ctx context.Context, request *http.Request, writer http.ResponseWriter, service *auth.Service) (auth.Account, bool, error) {
+	if ctx == nil || request == nil || writer == nil || service == nil {
+		return auth.Account{}, false, errors.New("nexssflow: browser session lookup requires an HTTP exchange and Auth service")
+	}
+	return service.CurrentBrowserAccount(auth.WithHTTPExchange(ctx, request, writer))
+}
+
+func withAuthHTTPMiddlewareContext(request *http.Request, userID string) *http.Request {
+	if request == nil {
+		return nil
+	}
+	return request.WithContext(withResolvedBrowserSession(request.Context(), userID))
+}
+
+func withRuntimeDependenciesOnRequest(request *http.Request, service *auth.Service, boundary ActionBoundary) (*http.Request, error) {
+	if request == nil {
+		return nil, errors.New("nexssflow: HTTP request is required for runtime dependencies")
+	}
+	dependencies, err := newRuntimeDependencies(service, boundary)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.WithValue(request.Context(), runtimeDependenciesKey{}, dependencies)
+	return request.WithContext(ctx), nil
 }
 
 func (runtime *authHostRuntime) prepareRequest(writer http.ResponseWriter, r *http.Request) (*http.Request, bool) {
@@ -200,7 +224,7 @@ func (runtime *authHostRuntime) ensureCSRFCookie(writer http.ResponseWriter, req
 	}
 	now := time.Now()
 	expires := now.Add(12 * time.Hour)
-	http.SetCookie(writer, &http.Cookie{
+	http.SetCookie(writer, &http.Cookie{ //nolint:gosec // Double-submit CSRF validation requires the browser to read this non-credential token.
 		Name: runtime.config.csrfCookieName, Value: token.Value, Path: "/",
 		Expires: expires, MaxAge: int(expires.Sub(now) / time.Second),
 		Secure: !runtime.config.allowInsecureCookies, HttpOnly: false,

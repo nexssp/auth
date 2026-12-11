@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nexssp/flow/compiler"
+	"github.com/nexssp/flow/compiler/contracts"
 	"github.com/nexssp/kernel/action"
 	redis "github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
@@ -50,11 +51,16 @@ func hostRuntimeScopeFromContext(ctx context.Context) (*hostRuntimeScope, error)
 	if ctx == nil {
 		return nil, errors.New("auth runtime: invocation context is required")
 	}
-	scope, ok := ctx.Value(hostRuntimeScopeKey{}).(*hostRuntimeScope)
-	if !ok || scope == nil {
-		return nil, errors.New("auth runtime: attach WithHostRuntimeScope before initialization")
+	if scope, ok := ctx.Value(hostRuntimeScopeKey{}).(*hostRuntimeScope); ok && scope != nil {
+		return scope, nil
 	}
-	return scope, nil
+	if registry, ok := contracts.ServiceRegistryFromContext(ctx); ok {
+		scope, err := serviceFromRegistry[*hostRuntimeScope](registry, ServiceSlotHostRuntimeScope)
+		if err == nil && scope != nil {
+			return scope, nil
+		}
+	}
+	return nil, errors.New("auth runtime: invocation provider scope is unavailable; use the Auth Flow bundle")
 }
 
 func (scope *hostRuntimeScope) current() *authHostRuntime {
@@ -99,6 +105,14 @@ func (scope *hostRuntimeScope) take() *authHostRuntime {
 	scope.runtime = nil
 	scope.mu.Unlock()
 	return runtime
+}
+
+func (scope *hostRuntimeScope) close() error {
+	runtime := scope.take()
+	if runtime == nil {
+		return nil
+	}
+	return runtime.close()
 }
 
 type hostRuntimeConfig struct {
@@ -170,6 +184,9 @@ func newAuthHTTPMiddleware(ctx context.Context) (func(http.Handler) http.Handler
 	}
 	if runtime.isClosed() {
 		return nil, errors.New("auth runtime has already been shut down")
+	}
+	if !runtime.ready() {
+		return nil, errors.New("auth runtime is not ready; call auth.runtime.initialize() before thttp.listen")
 	}
 	return runtime.middleware, nil
 }
@@ -397,12 +414,12 @@ func migrateServiceStoreFromEnvironment(ctx context.Context) error {
 	return nil
 }
 
-func openPostgres(ctx context.Context, databaseURL string) (*gorm.DB, *sql.DB, error) {
-	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{})
+func openPostgres(ctx context.Context, databaseURL string) (db *gorm.DB, sqlDB *sql.DB, err error) {
+	db, err = gorm.Open(postgres.Open(databaseURL), &gorm.Config{})
 	if err != nil {
 		return nil, nil, err
 	}
-	sqlDB, err := db.DB()
+	sqlDB, err = db.DB()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -450,47 +467,74 @@ func (runtime *authHostRuntime) isClosed() bool {
 	return runtime.closed
 }
 
+func (runtime *authHostRuntime) ready() bool {
+	return runtime != nil && !runtime.isClosed() && runtime.service != nil &&
+		runtime.baseBoundary != nil && runtime.requestBoundary != nil &&
+		runtime.actionBoundary != nil && runtime.targetLimiter != nil &&
+		runtime.config.publicOrigin != "" && runtime.config.sessionCookieName != "" &&
+		runtime.config.csrfCookieName != ""
+}
+
 func hostRuntimeConfigFromEnvironment() (hostRuntimeConfig, error) {
 	var config hostRuntimeConfig
+	loaders := []func(*hostRuntimeConfig) error{
+		loadHostRuntimeDatabaseConfig,
+		loadHostRuntimePolicyConfig,
+		loadHostRuntimeSMTPConfig,
+		loadHostRuntimeRateLimitConfig,
+	}
+	for _, load := range loaders {
+		if err := load(&config); err != nil {
+			return config, err
+		}
+	}
+	if err := validateHostRuntimeConfig(config); err != nil {
+		return config, err
+	}
+	return config, nil
+}
+
+func loadHostRuntimeDatabaseConfig(config *hostRuntimeConfig) error {
 	var err error
 	if config.databaseURL, err = requiredEnvironment("DATABASE_URL"); err != nil {
-		return config, err
+		return err
 	}
 	if config.redisURL, err = requiredEnvironment("AUTH_REDIS_URL"); err != nil {
-		return config, err
+		return err
 	}
 	if config.publicOrigin, err = requiredEnvironment("AUTH_PUBLIC_ORIGIN"); err != nil {
-		return config, err
+		return err
 	}
 	if config.publicOrigin, err = normalizePublicOrigin(config.publicOrigin); err != nil {
-		return config, fmt.Errorf("auth runtime: %w", err)
+		return fmt.Errorf("auth runtime: %w", err)
 	}
+	return nil
+}
+
+func loadHostRuntimePolicyConfig(config *hostRuntimeConfig) error {
+	var err error
 	if config.turnstileSecret, err = requiredSecretEnvironment("AUTH_TURNSTILE_SECRET_KEY"); err != nil {
-		return config, err
+		return err
 	}
 	if config.turnstileHostname, err = requiredEnvironment("AUTH_TURNSTILE_HOSTNAME"); err != nil {
-		return config, err
+		return err
 	}
 	mode, err := requiredEnvironment("AUTH_EMAIL_VERIFICATION_MODE")
 	if err != nil {
-		return config, err
+		return err
 	}
 	config.emailVerification = auth.EmailVerificationMode(strings.TrimSpace(mode))
 	if config.registrationEnabled, err = requiredBoolEnvironment("AUTH_REGISTRATION_ENABLED"); err != nil {
-		return config, err
+		return err
 	}
 	if config.termsRequired, err = requiredBoolEnvironment("AUTH_TERMS_REQUIRED"); err != nil {
-		return config, err
+		return err
 	}
 	if config.allowInsecureCookies, err = optionalBoolEnvironment("AUTH_ALLOW_INSECURE_COOKIES", false); err != nil {
-		return config, err
+		return err
 	}
-	if config.sessionCookieName, err = optionalEnvironment("AUTH_SESSION_COOKIE_NAME", ""); err != nil {
-		return config, err
-	}
-	if config.csrfCookieName, err = optionalEnvironment("AUTH_CSRF_COOKIE_NAME", ""); err != nil {
-		return config, err
-	}
+	config.sessionCookieName = optionalEnvironment("AUTH_SESSION_COOKIE_NAME")
+	config.csrfCookieName = optionalEnvironment("AUTH_CSRF_COOKIE_NAME")
 	if config.allowInsecureCookies {
 		if config.sessionCookieName == "" {
 			config.sessionCookieName = "nflow_session"
@@ -507,64 +551,87 @@ func hostRuntimeConfigFromEnvironment() (hostRuntimeConfig, error) {
 		}
 	}
 	if config.sessionAbsoluteLife, err = optionalDurationEnvironment("AUTH_SESSION_ABSOLUTE_LIFETIME", 720*time.Hour); err != nil {
-		return config, err
+		return err
 	}
 	if config.sessionIdleLife, err = optionalDurationEnvironment("AUTH_SESSION_IDLE_LIFETIME", 12*time.Hour); err != nil {
-		return config, err
+		return err
 	}
+	return nil
+}
+
+func loadHostRuntimeSMTPConfig(config *hostRuntimeConfig) error {
+	var err error
 	if config.smtpHost, err = requiredEnvironment("AUTH_SMTP_HOST"); err != nil {
-		return config, err
+		return err
 	}
 	port, err := requiredEnvironment("AUTH_SMTP_PORT")
 	if err != nil {
-		return config, err
+		return err
 	}
 	config.smtpPort, err = strconv.Atoi(port)
 	if err != nil || config.smtpPort < 1 || config.smtpPort > 65535 {
-		return config, errors.New("auth runtime: AUTH_SMTP_PORT must be a valid TCP port")
+		return errors.New("auth runtime: AUTH_SMTP_PORT must be a valid TCP port")
 	}
 	if config.smtpUsername, err = requiredEnvironment("AUTH_SMTP_USERNAME"); err != nil {
-		return config, err
+		return err
 	}
 	if config.smtpPassword, err = requiredSecretEnvironment("AUTH_SMTP_PASSWORD"); err != nil {
-		return config, err
+		return err
 	}
 	if config.smtpFrom, err = requiredEnvironment("AUTH_SMTP_FROM"); err != nil {
-		return config, err
+		return err
 	}
 	if config.smtpTLSMode, err = requiredEnvironment("AUTH_SMTP_TLS_MODE"); err != nil {
-		return config, err
+		return err
 	}
+	return nil
+}
+
+func loadHostRuntimeRateLimitConfig(config *hostRuntimeConfig) error {
+	var err error
 	if config.rateLimitRPS, err = optionalFloatEnvironment("AUTH_RATE_LIMIT_RPS", 1); err != nil {
-		return config, err
+		return err
 	}
 	if config.rateLimitBurst, err = optionalIntEnvironment("AUTH_RATE_LIMIT_BURST", 5); err != nil {
-		return config, err
+		return err
 	}
 	if config.targetLimitRPS, err = optionalFloatEnvironment("AUTH_TARGET_LIMIT_RPS", 0.1); err != nil {
-		return config, err
+		return err
 	}
 	if config.targetLimitBurst, err = optionalIntEnvironment("AUTH_TARGET_LIMIT_BURST", 3); err != nil {
-		return config, err
+		return err
 	}
 	key, err := requiredSecretEnvironment("AUTH_RATE_LIMIT_HMAC_KEY")
 	if err != nil {
-		return config, err
+		return err
 	}
 	if len(key) < 32 {
-		return config, errors.New("auth runtime: AUTH_RATE_LIMIT_HMAC_KEY must contain at least 32 bytes")
+		return errors.New("auth runtime: AUTH_RATE_LIMIT_HMAC_KEY must contain at least 32 bytes")
 	}
 	config.rateLimitHMACKey = []byte(key)
-	if config.trustedProxyCIDRs, err = proxyCIDRsFromEnvironment(); err != nil {
-		return config, err
-	}
-	if err := validateHostRuntimeConfig(config); err != nil {
-		return config, err
-	}
-	return config, nil
+	config.trustedProxyCIDRs, err = proxyCIDRsFromEnvironment()
+	return err
 }
 
 func validateHostRuntimeConfig(config hostRuntimeConfig) error {
+	validators := []func(hostRuntimeConfig) error{
+		validateHostRuntimeRegistration,
+		validateHostRuntimeDatabases,
+		validateHostRuntimeOriginAndCookies,
+		validateHostRuntimeSessionLifetime,
+		validateHostRuntimeTurnstile,
+		validateHostRuntimeSMTP,
+		validateHostRuntimeRateLimits,
+	}
+	for _, validate := range validators {
+		if err := validate(config); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateHostRuntimeRegistration(config hostRuntimeConfig) error {
 	if config.emailVerification != auth.VerificationDisabled && config.emailVerification != auth.VerificationOptional && config.emailVerification != auth.VerificationRequired {
 		return errors.New("auth runtime: AUTH_EMAIL_VERIFICATION_MODE must be disabled, optional, or required")
 	}
@@ -574,15 +641,27 @@ func validateHostRuntimeConfig(config hostRuntimeConfig) error {
 	if config.registrationEnabled && config.emailVerification != auth.VerificationRequired {
 		return errors.New("auth runtime: AUTH_EMAIL_VERIFICATION_MODE must be required while password registration is enabled")
 	}
+	return nil
+}
+
+func validateHostRuntimeDatabases(config hostRuntimeConfig) error {
 	if err := validateDatabaseURL(config.databaseURL, config.allowInsecureCookies); err != nil {
 		return err
 	}
-	if err := validateRedisURL(config.redisURL, config.allowInsecureCookies); err != nil {
+	return validateRedisURL(config.redisURL, config.allowInsecureCookies)
+}
+
+func validateHostRuntimeOriginAndCookies(config hostRuntimeConfig) error {
+	if _, err := validateHostRuntimeOrigin(config); err != nil {
 		return err
 	}
+	return validateHostRuntimeCookieNames(config)
+}
+
+func validateHostRuntimeOrigin(config hostRuntimeConfig) (bool, error) {
 	origin, err := url.Parse(config.publicOrigin)
 	if err != nil || !origin.IsAbs() || origin.Host == "" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" || (origin.Path != "" && origin.Path != "/") {
-		return errors.New("auth runtime: AUTH_PUBLIC_ORIGIN must be an absolute origin without a path, query, or fragment")
+		return false, errors.New("auth runtime: AUTH_PUBLIC_ORIGIN must be an absolute origin without a path, query, or fragment")
 	}
 	host := strings.ToLower(origin.Hostname())
 	loopback := host == "localhost"
@@ -590,13 +669,20 @@ func validateHostRuntimeConfig(config hostRuntimeConfig) error {
 		loopback = true
 	}
 	if origin.Scheme != runtimeHTTPSScheme && (!config.allowInsecureCookies || origin.Scheme != runtimeHTTPScheme || !loopback) {
-		return errors.New("auth runtime: AUTH_PUBLIC_ORIGIN must use HTTPS except for explicitly insecure loopback development")
+		return false, errors.New("auth runtime: AUTH_PUBLIC_ORIGIN must use HTTPS except for explicitly insecure loopback development")
 	}
 	if config.allowInsecureCookies && !loopback {
-		return errors.New("auth runtime: insecure browser cookies are allowed only for localhost or a loopback IP")
+		return false, errors.New("auth runtime: insecure browser cookies are allowed only for localhost or a loopback IP")
 	}
+	return loopback, nil
+}
+
+func validateHostRuntimeCookieNames(config hostRuntimeConfig) error {
 	if !validRuntimeCookieName(config.sessionCookieName) || !validRuntimeCookieName(config.csrfCookieName) {
 		return errors.New("auth runtime: session and CSRF cookie names must be valid HTTP cookie names")
+	}
+	if config.sessionCookieName == config.csrfCookieName {
+		return errors.New("auth runtime: session and CSRF cookie names must be different")
 	}
 	if config.allowInsecureCookies && (strings.HasPrefix(config.sessionCookieName, "__Host-") || strings.HasPrefix(config.sessionCookieName, "__Secure-") || strings.HasPrefix(config.csrfCookieName, "__Host-") || strings.HasPrefix(config.csrfCookieName, "__Secure-")) {
 		return errors.New("auth runtime: insecure development cookies must not use __Host- or __Secure- prefixes")
@@ -604,12 +690,29 @@ func validateHostRuntimeConfig(config hostRuntimeConfig) error {
 	if !config.allowInsecureCookies && (!strings.HasPrefix(config.sessionCookieName, "__Host-") || !strings.HasPrefix(config.csrfCookieName, "__Host-")) {
 		return errors.New("auth runtime: Secure production cookies must use __Host- names")
 	}
+	return nil
+}
+
+func validateHostRuntimeSessionLifetime(config hostRuntimeConfig) error {
 	if config.sessionAbsoluteLife <= 0 || config.sessionIdleLife <= 0 || config.sessionIdleLife > config.sessionAbsoluteLife {
 		return errors.New("auth runtime: session lifetimes must be positive and idle lifetime no longer than absolute lifetime")
 	}
+	return nil
+}
+
+func validateHostRuntimeTurnstile(config hostRuntimeConfig) error {
+	origin, err := url.Parse(config.publicOrigin)
+	if err != nil {
+		return errors.New("auth runtime: AUTH_PUBLIC_ORIGIN must be an absolute origin without a path, query, or fragment")
+	}
+	host := strings.ToLower(origin.Hostname())
 	if !strings.EqualFold(host, config.turnstileHostname) {
 		return errors.New("auth runtime: AUTH_TURNSTILE_HOSTNAME must match AUTH_PUBLIC_ORIGIN's hostname")
 	}
+	return nil
+}
+
+func validateHostRuntimeSMTP(config hostRuntimeConfig) error {
 	if config.smtpTLSMode != smtpTLSModeStartTLS && config.smtpTLSMode != smtpTLSModeImplicit {
 		return errors.New("auth runtime: AUTH_SMTP_TLS_MODE must be starttls or implicit")
 	}
@@ -619,6 +722,10 @@ func validateHostRuntimeConfig(config hostRuntimeConfig) error {
 	if (config.smtpTLSMode == smtpTLSModeImplicit && config.smtpPort != 465) || (config.smtpTLSMode == smtpTLSModeStartTLS && config.smtpPort == 465) {
 		return errors.New("auth runtime: use SMTP port 465 with implicit TLS or a non-465 port with STARTTLS")
 	}
+	return nil
+}
+
+func validateHostRuntimeRateLimits(config hostRuntimeConfig) error {
 	if config.rateLimitRPS <= 0 || config.rateLimitBurst < 1 || config.targetLimitRPS <= 0 || config.targetLimitBurst < 1 {
 		return errors.New("auth runtime: rate-limit rates and bursts must be positive")
 	}
@@ -705,12 +812,12 @@ func requiredSecretEnvironment(name string) (string, error) {
 	return value, nil
 }
 
-func optionalEnvironment(name, fallback string) (string, error) {
+func optionalEnvironment(name string) string {
 	value, ok := os.LookupEnv(name)
 	if !ok || strings.TrimSpace(value) == "" {
-		return fallback, nil
+		return ""
 	}
-	return strings.TrimSpace(value), nil
+	return strings.TrimSpace(value)
 }
 
 func requiredBoolEnvironment(name string) (bool, error) {
@@ -738,9 +845,9 @@ func optionalBoolEnvironment(name string, fallback bool) (bool, error) {
 }
 
 func optionalDurationEnvironment(name string, fallback time.Duration) (time.Duration, error) {
-	value, err := optionalEnvironment(name, "")
-	if err != nil || value == "" {
-		return fallback, err
+	value := optionalEnvironment(name)
+	if value == "" {
+		return fallback, nil
 	}
 	parsed, err := time.ParseDuration(value)
 	if err != nil || parsed <= 0 {
@@ -750,9 +857,9 @@ func optionalDurationEnvironment(name string, fallback time.Duration) (time.Dura
 }
 
 func optionalIntEnvironment(name string, fallback int) (int, error) {
-	value, err := optionalEnvironment(name, "")
-	if err != nil || value == "" {
-		return fallback, err
+	value := optionalEnvironment(name)
+	if value == "" {
+		return fallback, nil
 	}
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed < 1 {
@@ -762,9 +869,9 @@ func optionalIntEnvironment(name string, fallback int) (int, error) {
 }
 
 func optionalFloatEnvironment(name string, fallback float64) (float64, error) {
-	value, err := optionalEnvironment(name, "")
-	if err != nil || value == "" {
-		return fallback, err
+	value := optionalEnvironment(name)
+	if value == "" {
+		return fallback, nil
 	}
 	parsed, err := strconv.ParseFloat(value, 64)
 	if err != nil || parsed <= 0 {
@@ -793,5 +900,5 @@ func validRuntimeCookieName(name string) bool {
 	if name == "" {
 		return false
 	}
-	return (&http.Cookie{Name: name}).Valid() == nil
+	return (&http.Cookie{Name: name}).Valid() == nil //nolint:gosec // Validates cookie-name syntax only; this value is never emitted.
 }

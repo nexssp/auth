@@ -37,6 +37,7 @@ const (
 	ServiceSlotRequestLimiter     = "auth.request_limiter"
 	ServiceSlotTargetLimiter      = "auth.target_limiter"
 	ServiceSlotService            = "auth.service"
+	ServiceSlotHostRuntimeScope   = "auth.host_runtime_scope"
 	ServiceSlotHTTPMiddlewareName = "nexss-auth"
 )
 
@@ -103,6 +104,23 @@ func runtimeProviderBundles(opts map[string]string) ([]contracts.ServiceProvider
 		return nil, nil, err
 	}
 	return buildRuntimeServiceProviders(cfg, mode), []string{ServiceSlotService}, nil
+}
+
+func hostRuntimeServiceProvider() contracts.ServiceProvider {
+	middlewareSlot := thttpflow.HTTPMiddlewareServiceSlot(ServiceSlotHTTPMiddlewareName)
+	return contracts.ServiceProvider{
+		ID:       "auth.provider.host_runtime",
+		Provides: []string{ServiceSlotHostRuntimeScope, middlewareSlot},
+		New: func(context.Context, contracts.ServiceLookup) (map[string]any, contracts.ServiceCleanupFunc, error) {
+			scope := &hostRuntimeScope{}
+			return map[string]any{
+				ServiceSlotHostRuntimeScope: scope,
+				middlewareSlot:              thttpflow.HTTPMiddlewareFactory(newAuthHTTPMiddleware),
+			}, func(context.Context) error {
+				return scope.close()
+			}, nil
+		},
+	}
 }
 
 func validateRuntimeProviderConfig(cfg runtimeProviderConfig) (auth.EmailVerificationMode, error) {
@@ -396,8 +414,8 @@ type memorySessionEntry struct {
 	lastSeen time.Time
 }
 
-func newMemoryBrowserSessions(name string, secure bool, absolute, idle time.Duration) *memoryBrowserSessions {
-	return &memoryBrowserSessions{name: name, secure: !secure, absolute: absolute, idle: idle, entries: make(map[string]memorySessionEntry)}
+func newMemoryBrowserSessions(name string, allowInsecureCookies bool, absolute, idle time.Duration) *memoryBrowserSessions {
+	return &memoryBrowserSessions{name: name, secure: !allowInsecureCookies, absolute: absolute, idle: idle, entries: make(map[string]memorySessionEntry)}
 }
 func (s *memoryBrowserSessions) SessionCookieName() string       { return s.name }
 func (s *memoryBrowserSessions) SecureCookies() bool             { return s.secure }
@@ -422,10 +440,7 @@ func (s *memoryBrowserSessions) EstablishBrowserSession(ctx context.Context, ses
 	}
 	s.entries[auth.TokenDigest(token.Value)] = memorySessionEntry{session: session, lastSeen: now}
 	s.mu.Unlock()
-	http.SetCookie(exchange.Response, &http.Cookie{
-		Name: s.name, Value: token.Value, Path: "/", Expires: session.ExpiresAt,
-		MaxAge: int(time.Until(session.ExpiresAt).Seconds()), HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode,
-	})
+	setMemoryBrowserSessionCookie(exchange.Response, s.name, token.Value, session.ExpiresAt, int(time.Until(session.ExpiresAt).Seconds()), s.secure)
 	return nil
 }
 
@@ -447,7 +462,7 @@ func (s *memoryBrowserSessions) CurrentBrowserSession(ctx context.Context) (auth
 	}
 	if !entry.session.ExpiresAt.After(now) || !entry.lastSeen.Add(s.idle).After(now) {
 		delete(s.entries, digest)
-		http.SetCookie(exchange.Response, &http.Cookie{Name: s.name, Value: "", Path: "/", Expires: time.Unix(1, 0), MaxAge: -1, HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode})
+		setMemoryBrowserSessionCookie(exchange.Response, s.name, "", time.Unix(1, 0), -1, s.secure)
 		return auth.BrowserSession{}, false, nil
 	}
 	entry.lastSeen = now
@@ -465,8 +480,17 @@ func (s *memoryBrowserSessions) EndBrowserSession(ctx context.Context) error {
 		delete(s.entries, auth.TokenDigest(cookie.Value))
 		s.mu.Unlock()
 	}
-	http.SetCookie(exchange.Response, &http.Cookie{Name: s.name, Value: "", Path: "/", Expires: time.Unix(1, 0), MaxAge: -1, HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode})
+	setMemoryBrowserSessionCookie(exchange.Response, s.name, "", time.Unix(1, 0), -1, s.secure)
 	return nil
+}
+
+func setMemoryBrowserSessionCookie(response http.ResponseWriter, name, value string, expires time.Time, maxAge int, secure bool) {
+	// Explicitly insecure cookies are restricted to the loopback-only development provider.
+	cookie := &http.Cookie{ //nolint:gosec // Secure may be false only for the validated loopback-only development provider.
+		Name: name, Value: value, Path: "/", Expires: expires, MaxAge: maxAge,
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
+	}
+	http.SetCookie(response, cookie)
 }
 
 func (s *memoryBrowserSessions) close() {

@@ -186,7 +186,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	if err := compiler.ValidateBundle(bundle); err != nil {
 		t.Fatal(err)
 	}
-	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 14 {
+	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 17 {
 		t.Fatalf("bundle registration = %#v", bundle)
 	}
 	wantActions := []string{
@@ -194,6 +194,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 		"auth.password_forgot", "auth.password_reset", "auth.email_verify", "auth.email_resend",
 		"auth.api_key_new", "auth.api_key_parse", "auth.api_key_authorization_digest",
 		"auth.api_key_authorization_verify", "auth.api_key_reveal_once", "auth.api_key_active",
+		"auth.runtime.migrate", "auth.runtime.initialize", "auth.runtime.shutdown",
 	}
 	gotActions := make(map[string]bool, len(bundle.Libraries[0].Actions))
 	for _, mounted := range bundle.Libraries[0].Actions {
@@ -484,7 +485,8 @@ func buildFlowConfig(t *testing.T, bundle compiler.Bundle) runner.Config {
 
 func flowTestHTTPContext(ctx context.Context) context.Context {
 	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://auth.example.test/auth/login", http.NoBody)
-	return transport.WithHTTPExchange(ctx, request, httptest.NewRecorder())
+	request = withAuthHTTPMiddlewareContext(request, "")
+	return transport.WithHTTPExchange(request.Context(), request, httptest.NewRecorder())
 }
 
 func executeLifecycle(ctx context.Context, t *testing.T, config runner.Config, filename string, input map[string]any) runner.Execution {

@@ -324,8 +324,13 @@ func TestServiceStoreBrowserSessionCookieRotationRevocationAndExpiry(t *testing.
 	if _, active, err := store.CurrentBrowserSession(WithHTTPExchange(expiredRequest.Context(), expiredRequest, expiredResponse)); err != nil || active {
 		t.Fatalf("idle-expired session = (active=%t, err=%v), want inactive", active, err)
 	}
-	if len(expiredResponse.Result().Cookies()) == 0 || expiredResponse.Result().Cookies()[0].MaxAge >= 0 {
+	clearedCookies := expiredResponse.Result().Cookies()
+	if len(clearedCookies) == 0 || clearedCookies[0].MaxAge >= 0 {
 		t.Fatal("idle-expired session cookie was not cleared")
+	}
+	clearedCookie := clearedCookies[0]
+	if clearedCookie.Name != firstCookie.Name || clearedCookie.Value != "" || clearedCookie.Path != "/" || clearedCookie.Domain != "" || !clearedCookie.Secure || !clearedCookie.HttpOnly || clearedCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unsafe expired session cookie flags: %#v", clearedCookie)
 	}
 	if err := store.EndBrowserSession(context.Background()); err == nil {
 		t.Fatal("EndBrowserSession succeeded without an HTTP exchange")
