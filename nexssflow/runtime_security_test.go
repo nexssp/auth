@@ -1,6 +1,8 @@
 package nexssflow
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -27,6 +29,7 @@ func testHostRuntimeConfig() hostRuntimeConfig {
 		databaseURL:         databaseURL,
 		redisURL:            redisURL,
 		publicOrigin:        "https://accounts.example.test",
+		turnstileEnabled:    true,
 		turnstileSecret:     "turnstile-secret",
 		turnstileHostname:   "accounts.example.test",
 		mfaPepper:           []byte(strings.Repeat("m", 32)),
@@ -68,6 +71,74 @@ func TestAuthOperationForRequestMapsMFAEndpoints(t *testing.T) {
 	}
 }
 
+func TestHostRuntimeTurnstileEnablementConfiguration(t *testing.T) {
+	tests := []struct {
+		name, enabledEnv, secret, hostname string
+		wantEnabled                        bool
+		wantError                          string
+	}{
+		{"default enabled", "", "turnstile-secret", "accounts.example.test", true, ""},
+		{"explicit enabled", "true", "turnstile-secret", "accounts.example.test", true, ""},
+		{"explicit disabled", "false", "", "", false, ""},
+		{"disabled ignores partial credentials", "false", "turnstile-secret", "", false, ""},
+		{"default enabled requires credentials", "", "", "", true, "AUTH_TURNSTILE_SECRET_KEY"},
+		{"enabled requires hostname", "true", "turnstile-secret", "", true, "AUTH_TURNSTILE_HOSTNAME"},
+		{"enabled requires secret", "true", "", "accounts.example.test", true, "AUTH_TURNSTILE_SECRET_KEY"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("AUTH_TURNSTILE_ENABLED", test.enabledEnv)
+			t.Setenv("AUTH_TURNSTILE_SECRET_KEY", test.secret)
+			t.Setenv("AUTH_TURNSTILE_HOSTNAME", test.hostname)
+
+			config := testHostRuntimeConfig()
+			config.turnstileEnabled = false
+			config.turnstileSecret = ""
+			config.turnstileHostname = ""
+			if err := loadHostRuntimeTurnstileConfig(&config); test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("loadHostRuntimeTurnstileConfig() error = %v, want it to name %s", err, test.wantError)
+				}
+				return
+			} else if err != nil {
+				t.Fatalf("loadHostRuntimeTurnstileConfig(): %v", err)
+			}
+			if config.turnstileEnabled != test.wantEnabled {
+				t.Fatalf("turnstileEnabled = %t, want %t", config.turnstileEnabled, test.wantEnabled)
+			}
+			if err := validateHostRuntimeConfig(config); err != nil {
+				t.Fatalf("validateHostRuntimeConfig(): %v", err)
+			}
+
+			base := &flowTestBoundary{}
+			operations := []auth.BoundaryOperation{auth.BoundaryLogin, auth.BoundaryMFAVerify}
+			boundary, err := newHostRuntimeActionBoundary(base, config)
+			if err != nil {
+				t.Fatalf("newHostRuntimeActionBoundary(): %v", err)
+			}
+			if test.wantEnabled {
+				if _, ok := boundary.(*TurnstileActionBoundary); !ok {
+					t.Fatalf("configured boundary type = %T, want *TurnstileActionBoundary", boundary)
+				}
+				for _, operation := range operations {
+					if err := boundary.AuthorizeAuthFlowAction(context.Background(), operation, ""); !errors.Is(err, auth.ErrTurnstileRequired) {
+						t.Fatalf("enabled boundary missing-token error for %q = %v, want ErrTurnstileRequired", operation, err)
+					}
+				}
+				return
+			}
+			if boundary != base {
+				t.Fatalf("disabled boundary = %T, want unchanged host boundary", boundary)
+			}
+			for _, operation := range operations {
+				if err := boundary.AuthorizeAuthFlowAction(context.Background(), operation, ""); err != nil {
+					t.Fatalf("disabled Turnstile rejected %q with no token: %v", operation, err)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateHostRuntimeConfigRequiresProductionTransportSecurity(t *testing.T) {
 	config := testHostRuntimeConfig()
 	if err := validateHostRuntimeConfig(config); err != nil {
@@ -86,6 +157,7 @@ func TestValidateHostRuntimeConfigRequiresProductionTransportSecurity(t *testing
 		{"non-host-only session cookie", func(config *hostRuntimeConfig) { config.sessionCookieName = "session" }},
 		{"session and CSRF cookies share a name", func(config *hostRuntimeConfig) { config.sessionCookieName = config.csrfCookieName }},
 		{"mismatched Turnstile hostname", func(config *hostRuntimeConfig) { config.turnstileHostname = "other.example.test" }},
+		{"invalid Turnstile secret", func(config *hostRuntimeConfig) { config.turnstileSecret = strings.Repeat("s", 513) }},
 		{"short MFA pepper", func(config *hostRuntimeConfig) { config.mfaPepper = []byte(strings.Repeat("m", 31)) }},
 		{"idle lifetime longer than absolute", func(config *hostRuntimeConfig) { config.sessionIdleLife = 31 * 24 * time.Hour }},
 		{"SMTP port and TLS mode mismatch", func(config *hostRuntimeConfig) { config.smtpPort = 465 }},

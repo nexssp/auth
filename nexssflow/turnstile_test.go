@@ -39,8 +39,11 @@ func TestTurnstileActionBoundaryVerifiesActionBoundResponse(t *testing.T) {
 func TestTurnstileActionBoundaryRequiresTokenAndPreservesHostDenial(t *testing.T) {
 	base := &flowTestBoundary{}
 	verificationCalls := 0
-	verifier := flowTurnstileVerifierFunc(func(context.Context, string, string) error {
+	verifier := flowTurnstileVerifierFunc(func(_ context.Context, token, _ string) error {
 		verificationCalls++
+		if token == "invalid-response" {
+			return auth.ErrTurnstileRejected
+		}
 		return nil
 	})
 	boundary, err := NewTurnstileActionBoundary(base, verifier, auth.BoundaryLogin)
@@ -60,6 +63,14 @@ func TestTurnstileActionBoundaryRequiresTokenAndPreservesHostDenial(t *testing.T
 	}
 	if verificationCalls != 0 {
 		t.Fatalf("verifier calls = %d, want 0 after host denial", verificationCalls)
+	}
+
+	base.reject = nil
+	if err := boundary.AuthorizeAuthFlowAction(context.Background(), auth.BoundaryLogin, "invalid-response"); !errors.Is(err, auth.ErrTurnstileRejected) {
+		t.Fatalf("invalid-token error = %v, want ErrTurnstileRejected", err)
+	}
+	if verificationCalls != 1 {
+		t.Fatalf("verifier calls = %d, want 1 for invalid token", verificationCalls)
 	}
 }
 

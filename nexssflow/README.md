@@ -4,6 +4,8 @@ The Auth bundle exports [`nflows/auth.nflow`](nflows/auth.nflow), which defines 
 
 > **Production deployment contract.** The host-configured runtime requires production-owned credentials, policy, and infrastructure configuration. Apply `auth.runtime.migrate()` as a separate privileged deployment step; at HTTP startup call `auth.runtime.initialize()` before `thttp.listen`, then `auth.runtime.shutdown()` after the listener exits. Do not use the development SQLite provider set for production.
 
+For the built-in host runtime, `AUTH_TURNSTILE_ENABLED` defaults to `true`; set it to `false` to disable the Turnstile challenge wrapper while origin/CSRF and rate-limit checks remain active. When enabled, `AUTH_TURNSTILE_SECRET_KEY` and `AUTH_TURNSTILE_HOSTNAME` are both required and validated at startup. Flow request schemas allow `turnstile_token` to be omitted, but the enabled action boundary rejects a missing or invalid response.
+
 ## Provider-composed local development
 
 The supported provider-composed integration proof is [`examples/app.dev.nflow`](examples/app.dev.nflow). Its `@require` configuration selects SQLite account/token storage, in-memory browser sessions and rate limiters, local host policy/security boundaries, and SMTP email rendering/delivery. It is intentionally development-only: it binds loopback HTTP, allows insecure cookies only for that loopback origin, and expects an SMTP-compatible server such as Mailpit on `127.0.0.1:1025`. It is not a production provider set.

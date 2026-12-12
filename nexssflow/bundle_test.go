@@ -247,9 +247,8 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 		t.Fatal("registration did not send a verification email through the fake sender")
 	}
 
-	loginInput := map[string]any{ //nolint:gosec // synthetic credentials used only by this test
+	loginInput := map[string]any{
 		"identifier": "flow-user@example.test", "password": password,
-		"turnstile_token": "flow-login-turnstile",
 	}
 	login := executeLifecycle(ctx, t, config, "login", loginInput)
 	var loggedIn loginResponse
@@ -257,7 +256,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	if !loggedIn.Authenticated || loggedIn.CredentialType != "browser_session" {
 		t.Fatalf("login output = %#v", loggedIn)
 	}
-	assertOutputOmits(t, login.Output, password, "flow-user@example.test", "flow-login-turnstile")
+	assertOutputOmits(t, login.Output, password, "flow-user@example.test")
 
 	current := executeLifecycle(xctx.WithUserID(ctx, account.ID), t, config, "current_session", nil)
 	var currentOutput auth.CurrentSessionResponse
@@ -330,7 +329,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 
 	wantCalls := []flowBoundaryCall{
 		{operation: auth.BoundaryRegister, token: "flow-test-turnstile"},
-		{operation: auth.BoundaryLogin, token: "flow-login-turnstile"},        //nolint:gosec // synthetic challenge response in the expected test trace
+		{operation: auth.BoundaryLogin},                                       // omitted response in this schema test
 		{operation: auth.BoundaryEmailVerify, token: "flow-resend-turnstile"}, //nolint:gosec // synthetic challenge response in the expected test trace
 		{operation: auth.BoundaryEmailVerify, token: "flow-verify-turnstile"},
 		{operation: auth.BoundaryPasswordReset, token: "flow-forgot-turnstile"},
@@ -404,9 +403,8 @@ func TestLoginRequiresAndCompletesSecondFactorBeforeSession(t *testing.T) {
 	}
 
 	verifyCtx := flowTestHTTPContextWithCookie(ctx, challengeCookie)
-	verified := executeLifecycle(verifyCtx, t, config, "login_mfa", map[string]any{ //nolint:gosec // synthetic MFA response values used only by this test
-		"code":            factor.code,
-		"turnstile_token": "flow-mfa-verify-turnstile",
+	verified := executeLifecycle(verifyCtx, t, config, "login_mfa", map[string]any{
+		"code": factor.code,
 	})
 	var verifyOutput mfaVerifyResponse
 	decodeOutput(t, verified.Output, &verifyOutput)
@@ -418,8 +416,8 @@ func TestLoginRequiresAndCompletesSecondFactorBeforeSession(t *testing.T) {
 	}
 	assertSecondFactorChallengeCookieCleared(verifyCtx, t)
 	wantCalls := []flowBoundaryCall{
-		{operation: auth.BoundaryLogin, token: "flow-mfa-login-turnstile"},      //nolint:gosec // synthetic challenge response in the expected test trace
-		{operation: auth.BoundaryMFAVerify, token: "flow-mfa-verify-turnstile"}, //nolint:gosec // synthetic challenge response in the expected test trace
+		{operation: auth.BoundaryLogin, token: "flow-mfa-login-turnstile"}, //nolint:gosec // synthetic challenge response in the expected test trace
+		{operation: auth.BoundaryMFAVerify},                                // omitted response in this schema test
 	}
 	if got := boundary.calls(); len(got) != len(wantCalls) || got[0] != wantCalls[0] || got[1] != wantCalls[1] {
 		t.Fatalf("MFA request boundary calls = %#v, want %#v", got, wantCalls)

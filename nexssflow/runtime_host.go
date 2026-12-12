@@ -119,6 +119,7 @@ type hostRuntimeConfig struct {
 	databaseURL          string
 	redisURL             string
 	publicOrigin         string
+	turnstileEnabled     bool
 	turnstileSecret      string
 	turnstileHostname    string
 	mfaPepper            []byte
@@ -336,13 +337,6 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		_ = redisClient.Close()
 		return nil, fmt.Errorf("auth runtime: configure SMTP email delivery: %w", err)
 	}
-	turnstile, err := auth.NewCloudflareTurnstileVerifier(auth.CloudflareTurnstileConfig{
-		SecretKey: config.turnstileSecret, ExpectedHostname: config.turnstileHostname,
-	})
-	if err != nil {
-		_ = redisClient.Close()
-		return nil, fmt.Errorf("auth runtime: configure Cloudflare Turnstile: %w", err)
-	}
 	secondFactor, err := auth.NewEmailCodeMFAProvider(store.EmailMFAChallenges(), emails, config.mfaPepper)
 	if err != nil {
 		_ = redisClient.Close()
@@ -379,11 +373,10 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		_ = redisClient.Close()
 		return nil, fmt.Errorf("auth runtime: configure request rate limiting: %w", err)
 	}
-	flowBoundary, err := NewTurnstileActionBoundary(&runtimeActionBoundary{requests: requestBoundary}, turnstile,
-		auth.BoundaryLogin, auth.BoundaryMFAVerify, auth.BoundaryRegister, auth.BoundaryPasswordReset, auth.BoundaryEmailVerify)
+	flowBoundary, err := newHostRuntimeActionBoundary(&runtimeActionBoundary{requests: requestBoundary}, config)
 	if err != nil {
 		_ = redisClient.Close()
-		return nil, fmt.Errorf("auth runtime: configure Flow action boundary: %w", err)
+		return nil, err
 	}
 
 	closeDatabase = false
@@ -392,6 +385,24 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		requestBoundary: requestBoundary, actionBoundary: flowBoundary, targetLimiter: targetLimiter, db: db,
 		sqlDB: sqlDB, redisClient: redisClient,
 	}, nil
+}
+
+func newHostRuntimeActionBoundary(next ActionBoundary, config hostRuntimeConfig) (ActionBoundary, error) {
+	if !config.turnstileEnabled {
+		return next, nil
+	}
+	verifier, err := auth.NewCloudflareTurnstileVerifier(auth.CloudflareTurnstileConfig{
+		SecretKey: config.turnstileSecret, ExpectedHostname: config.turnstileHostname,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("auth runtime: configure Cloudflare Turnstile: %w", err)
+	}
+	boundary, err := NewTurnstileActionBoundary(next, verifier,
+		auth.BoundaryLogin, auth.BoundaryMFAVerify, auth.BoundaryRegister, auth.BoundaryPasswordReset, auth.BoundaryEmailVerify)
+	if err != nil {
+		return nil, fmt.Errorf("auth runtime: configure Flow action boundary: %w", err)
+	}
+	return boundary, nil
 }
 
 func migrateServiceStoreFromEnvironment(ctx context.Context) error {
@@ -519,11 +530,8 @@ func loadHostRuntimeDatabaseConfig(config *hostRuntimeConfig) error {
 
 func loadHostRuntimePolicyConfig(config *hostRuntimeConfig) error {
 	var err error
-	if config.turnstileSecret, err = requiredSecretEnvironment("AUTH_TURNSTILE_SECRET_KEY"); err != nil {
-		return err
-	}
-	if config.turnstileHostname, err = requiredEnvironment("AUTH_TURNSTILE_HOSTNAME"); err != nil {
-		return err
+	if turnstileErr := loadHostRuntimeTurnstileConfig(config); turnstileErr != nil {
+		return turnstileErr
 	}
 	pepper, err := requiredSecretEnvironment("AUTH_MFA_PEPPER")
 	if err != nil {
@@ -565,6 +573,26 @@ func loadHostRuntimePolicyConfig(config *hostRuntimeConfig) error {
 		return err
 	}
 	if config.sessionIdleLife, err = optionalDurationEnvironment("AUTH_SESSION_IDLE_LIFETIME", 12*time.Hour); err != nil {
+		return err
+	}
+	return nil
+}
+
+func loadHostRuntimeTurnstileConfig(config *hostRuntimeConfig) error {
+	enabled, err := optionalBoolEnvironment("AUTH_TURNSTILE_ENABLED", true)
+	if err != nil {
+		return err
+	}
+	config.turnstileEnabled = enabled
+	if !enabled {
+		config.turnstileSecret = ""
+		config.turnstileHostname = ""
+		return nil
+	}
+	if config.turnstileSecret, err = requiredSecretEnvironment("AUTH_TURNSTILE_SECRET_KEY"); err != nil {
+		return err
+	}
+	if config.turnstileHostname, err = requiredEnvironment("AUTH_TURNSTILE_HOSTNAME"); err != nil {
 		return err
 	}
 	return nil
@@ -713,6 +741,20 @@ func validateHostRuntimeSessionLifetime(config hostRuntimeConfig) error {
 }
 
 func validateHostRuntimeTurnstile(config hostRuntimeConfig) error {
+	if !config.turnstileEnabled {
+		return nil
+	}
+	if config.turnstileSecret == "" {
+		return errors.New("auth runtime: AUTH_TURNSTILE_SECRET_KEY is required when AUTH_TURNSTILE_ENABLED is true")
+	}
+	if config.turnstileHostname == "" {
+		return errors.New("auth runtime: AUTH_TURNSTILE_HOSTNAME is required when AUTH_TURNSTILE_ENABLED is true")
+	}
+	if _, err := auth.NewCloudflareTurnstileVerifier(auth.CloudflareTurnstileConfig{
+		SecretKey: config.turnstileSecret, ExpectedHostname: config.turnstileHostname,
+	}); err != nil {
+		return fmt.Errorf("auth runtime: configure Cloudflare Turnstile: %w", err)
+	}
 	origin, err := url.Parse(config.publicOrigin)
 	if err != nil {
 		return errors.New("auth runtime: AUTH_PUBLIC_ORIGIN must be an absolute origin without a path, query, or fragment")

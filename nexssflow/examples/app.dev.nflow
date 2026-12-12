@@ -41,7 +41,7 @@
   confirmation! string
   invite_code string
   terms_accepted! bool
-  turnstile_token! string
+  turnstile_token string
 }
 @schema auth_register_request {
   credentials! auth_register_credentials
@@ -54,7 +54,7 @@
 @schema auth_login_credentials {
   identifier! string
   password! string
-  turnstile_token! string
+  turnstile_token string
 }
 @schema auth_login_request {
   credentials! auth_login_credentials

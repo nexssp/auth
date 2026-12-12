@@ -25,7 +25,7 @@
   confirmation! string
   invite_code string
   terms_accepted! bool
-  turnstile_token! string
+  turnstile_token string
 }
 @schema register_request {
   credentials! register_credentials
@@ -38,7 +38,7 @@
 @schema login_credentials {
   identifier! string
   password! string
-  turnstile_token! string
+  turnstile_token string
 }
 @schema login_request {
   credentials! login_credentials
@@ -53,7 +53,7 @@
 
 @schema login_mfa_credentials {
   code! string
-  turnstile_token! string
+  turnstile_token string
 }
 @schema login_mfa_request {
   credentials! login_mfa_credentials
@@ -65,7 +65,7 @@
 
 @schema password_forgot_credentials {
   email! string `validate:"email"`
-  turnstile_token! string
+  turnstile_token string
 }
 @schema password_forgot_request {
   credentials! password_forgot_credentials
@@ -78,7 +78,7 @@
   token! string
   password! string
   confirmation! string
-  turnstile_token! string
+  turnstile_token string
 }
 @schema password_reset_request {
   credentials! password_reset_credentials
@@ -89,7 +89,7 @@
 
 @schema email_verify_credentials {
   token! string
-  turnstile_token! string
+  turnstile_token string
 }
 @schema email_verify_request {
   credentials! email_verify_credentials
@@ -100,7 +100,7 @@
 
 @schema email_resend_credentials {
   email! string `validate:"email"`
-  turnstile_token! string
+  turnstile_token string
 }
 @schema email_resend_request {
   credentials! email_resend_credentials
