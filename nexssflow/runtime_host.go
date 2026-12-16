@@ -19,6 +19,7 @@ import (
 	"github.com/nexssp/flow/compiler"
 	"github.com/nexssp/flow/compiler/contracts"
 	"github.com/nexssp/kernel/action"
+	"github.com/nexssp/kernel/xerr"
 	redis "github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -28,6 +29,8 @@ import (
 )
 
 type hostRuntimeScopeKey struct{}
+
+const hostRuntimeReadinessTimeout = time.Second
 
 type hostRuntimeScope struct {
 	mu      sync.RWMutex
@@ -169,9 +172,48 @@ func hostRuntimeActions() []action.AnyAction {
 		action.New("auth.runtime.initialize", func(ctx context.Context, _ struct{}) (struct{}, error) {
 			return struct{}{}, initializeHostRuntime(ctx)
 		}).Description("Validate and initialize the host-configured Auth runtime before starting the HTTP listener").Internal().Build(),
+		action.New("auth.runtime.readiness", func(ctx context.Context, _ struct{}) (struct{}, error) {
+			scope, err := hostRuntimeScopeFromContext(ctx)
+			if err != nil {
+				return struct{}{}, xerr.Unavailable("Authentication runtime is unavailable")
+			}
+			runtime := scope.current()
+			if runtime == nil || !runtime.ready() {
+				return struct{}{}, xerr.Unavailable("Authentication runtime is unavailable")
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return struct{}{}, hostRuntimeReadinessContextError(ctxErr)
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, hostRuntimeReadinessTimeout)
+			defer cancel()
+			if pingErr := runtime.sqlDB.PingContext(probeCtx); pingErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return struct{}{}, hostRuntimeReadinessContextError(ctxErr)
+				}
+				return struct{}{}, xerr.Unavailable("Authentication PostgreSQL is unavailable", pingErr)
+			}
+			if redisErr := runtime.redisClient.Ping(probeCtx).Err(); redisErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return struct{}{}, hostRuntimeReadinessContextError(ctxErr)
+				}
+				return struct{}{}, xerr.Unavailable("Authentication Redis is unavailable", redisErr)
+			}
+			return struct{}{}, nil
+		}).Description("Check Auth PostgreSQL and Redis with bounded non-mutating pings").Internal().Build(),
 		action.New("auth.runtime.shutdown", func(ctx context.Context, _ struct{}) (struct{}, error) {
 			return struct{}{}, shutdownHostRuntime(ctx)
 		}).Description("Close the Auth runtime's PostgreSQL and Redis connections after the HTTP listener stops").Internal().Build(),
+	}
+}
+
+func hostRuntimeReadinessContextError(ctxErr error) error {
+	switch {
+	case errors.Is(ctxErr, context.Canceled):
+		return xerr.Canceled("Authentication runtime readiness check was canceled", ctxErr)
+	case errors.Is(ctxErr, context.DeadlineExceeded):
+		return xerr.Timeout("Authentication runtime readiness check timed out", ctxErr)
+	default:
+		return xerr.Unavailable("Authentication runtime readiness check failed", ctxErr)
 	}
 }
 
@@ -291,7 +333,7 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		}
 	}()
 
-	store, err := auth.NewServiceStore(db, auth.ServiceStoreConfig{
+	storeConfig := auth.ServiceStoreConfig{
 		EmailVerificationMode:         config.emailVerification,
 		RegistrationEnabled:           config.registrationEnabled,
 		TermsRequired:                 config.termsRequired,
@@ -300,7 +342,8 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 		AllowInsecureCookies:          config.allowInsecureCookies,
 		SessionAbsoluteLife:           config.sessionAbsoluteLife,
 		SessionIdleLife:               config.sessionIdleLife,
-	})
+	}
+	store, err := auth.NewServiceStore(db, storeConfig)
 	if err != nil {
 		return nil, fmt.Errorf("auth runtime: configure service store: %w", err)
 	}
@@ -325,7 +368,12 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 	redisClient := redis.NewClient(redisOptions)
 	if pingErr := redisClient.Ping(ctx).Err(); pingErr != nil {
 		_ = redisClient.Close()
-		return nil, fmt.Errorf("auth runtime: connect to Redis rate-limit store: %w", pingErr)
+		return nil, fmt.Errorf("auth runtime: connect to Redis session and rate-limit store: %w", pingErr)
+	}
+	browserSessions, err := auth.NewRedisBrowserSessionHost(redisClient, store, storeConfig)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, fmt.Errorf("auth runtime: configure Redis browser sessions: %w", err)
 	}
 
 	emails, err := newSMTPAuthEmailSender(smtpEmailConfig{
@@ -344,7 +392,7 @@ func buildHostRuntime(ctx context.Context, config hostRuntimeConfig) (*authHostR
 	}
 
 	service, err := auth.NewService(auth.ServiceConfig{
-		Accounts: store, Policy: store, BrowserSessions: store,
+		Accounts: store, Policy: store, BrowserSessions: browserSessions,
 		BrowserSessionLifetime: func(context.Context, auth.Account) (time.Duration, error) {
 			return config.sessionAbsoluteLife, nil
 		},
@@ -488,6 +536,7 @@ func (runtime *authHostRuntime) ready() bool {
 	return runtime != nil && !runtime.isClosed() && runtime.service != nil &&
 		runtime.baseBoundary != nil && runtime.requestBoundary != nil &&
 		runtime.actionBoundary != nil && runtime.targetLimiter != nil &&
+		runtime.sqlDB != nil && runtime.redisClient != nil &&
 		runtime.config.publicOrigin != "" && runtime.config.sessionCookieName != "" &&
 		runtime.config.csrfCookieName != ""
 }

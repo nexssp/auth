@@ -84,10 +84,11 @@ func Bundle(opts map[string]string) compiler.Bundle {
 		ArgSchemas:   apiKeyArgSchemas(),
 		WrapPipeline: bridgeAuthRuntimePipeline,
 	}
-	if accountListConfigErr != nil {
+	switch {
+	case accountListConfigErr != nil:
 		bundle.ServiceProviders = []contracts.ServiceProvider{invalidRuntimeConfigurationProvider(accountListConfigErr)}
 		bundle.RequiredServices = []string{ServiceSlotService, thttpflow.HTTPMiddlewareServiceSlot(ServiceSlotHTTPMiddlewareName)}
-	} else if hasConfiguredProviders {
+	case hasConfiguredProviders:
 		providers, required, err := runtimeProviderBundles(opts)
 		if err != nil {
 			providers = []contracts.ServiceProvider{invalidRuntimeConfigurationProvider(err)}
@@ -95,7 +96,7 @@ func Bundle(opts map[string]string) compiler.Bundle {
 		}
 		bundle.ServiceProviders = providers
 		bundle.RequiredServices = required
-	} else {
+	default:
 		bundle.ServiceProviders = []contracts.ServiceProvider{hostRuntimeServiceProvider()}
 	}
 	return withAuthRoutesModule(bundle)

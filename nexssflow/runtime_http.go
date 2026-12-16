@@ -107,7 +107,7 @@ func (runtime *authHostRuntime) middleware(next http.Handler) http.Handler {
 			writeAuthRuntimeError(writer, http.StatusForbidden, "This local authentication service accepts loopback clients only.")
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.EscapedPath() == "/health/live" {
+		if r.Method == http.MethodGet && (r.URL.EscapedPath() == "/health/live" || r.URL.EscapedPath() == "/health/ready") {
 			next.ServeHTTP(writer, r)
 			return
 		}

@@ -220,7 +220,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	if err := compiler.ValidateBundle(bundle); err != nil {
 		t.Fatal(err)
 	}
-	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 20 {
+	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 21 {
 		t.Fatalf("bundle registration = %#v", bundle)
 	}
 	wantActions := []string{
@@ -228,7 +228,7 @@ func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 		"auth.password_forgot", "auth.password_reset", "auth.email_verify", "auth.email_resend",
 		"auth.api_key_new", "auth.api_key_parse", "auth.api_key_authorization_digest",
 		"auth.api_key_authorization_verify", "auth.api_key_reveal_once", "auth.api_key_active",
-		"auth.runtime.migrate", "auth.runtime.initialize", "auth.runtime.shutdown",
+		"auth.runtime.migrate", "auth.runtime.initialize", "auth.runtime.readiness", "auth.runtime.shutdown",
 	}
 	gotActions := make(map[string]bool, len(bundle.Libraries[0].Actions))
 	for _, mounted := range bundle.Libraries[0].Actions {

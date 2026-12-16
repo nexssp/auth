@@ -131,27 +131,33 @@ func NewServiceStore(db *gorm.DB, config ServiceStoreConfig) (*ServiceStore, err
 	if !config.EmailVerificationMode.valid() {
 		return nil, ErrVerificationModeUnset
 	}
+	if err := configureBrowserSessionConfig(&config); err != nil {
+		return nil, err
+	}
+	return &ServiceStore{db: db, config: config}, nil
+}
+
+func configureBrowserSessionConfig(config *ServiceStoreConfig) error {
+	if config == nil {
+		return errors.New("auth: browser session configuration is required")
+	}
 	if config.SessionAbsoluteLife <= 0 || config.SessionIdleLife <= 0 || config.SessionIdleLife > config.SessionAbsoluteLife {
-		return nil, errors.New("auth: browser session absolute and idle lifetimes must be positive, with idle no longer than absolute")
+		return errors.New("auth: browser session absolute and idle lifetimes must be positive, with idle no longer than absolute")
 	}
 	if config.SessionCookieName == "" {
 		config.SessionCookieName = "__Host-nexss_session"
 	}
 	if !cookieNamePattern.MatchString(config.SessionCookieName) {
-		return nil, errors.New("auth: unsafe browser session cookie name")
+		return errors.New("auth: unsafe browser session cookie name")
 	}
 	if config.AllowInsecureCookies && (strings.HasPrefix(config.SessionCookieName, "__Host-") || strings.HasPrefix(config.SessionCookieName, "__Secure-")) {
-		return nil, errors.New("auth: prefixed browser session cookies must remain Secure")
+		return errors.New("auth: prefixed browser session cookies must remain Secure")
 	}
-	if config.AllowInsecureCookies {
-		config.SessionCookieSecure = false
-	} else {
-		config.SessionCookieSecure = true
-	}
+	config.SessionCookieSecure = !config.AllowInsecureCookies
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &ServiceStore{db: db, config: config}, nil
+	return nil
 }
 
 // Migrate explicitly creates the service-store tables and indexes.
@@ -270,7 +276,7 @@ func (store *ServiceStore) ListAccountsAfter(ctx context.Context, afterID string
 func accountSummaries(rows []serviceStoreAccountSummary) []AccountSummary {
 	summaries := make([]AccountSummary, len(rows))
 	for i, row := range rows {
-		summaries[i] = AccountSummary{ID: row.ID, Email: row.Email, Username: row.Username, EmailVerified: row.EmailVerified}
+		summaries[i] = AccountSummary(row)
 	}
 	return summaries
 }
@@ -588,21 +594,29 @@ func (store *ServiceStore) EndBrowserSession(ctx context.Context) error {
 }
 
 func (store *ServiceStore) sessionCookie(value string, expires, now time.Time) *http.Cookie {
-	maxAge := max(int(expires.Sub(now)/time.Second), 1)
-	//nolint:gosec // G124 cannot prove the constructor-enforced default; Secure is false only after explicit AllowInsecureCookies opt-in.
-	return &http.Cookie{
-		Name: store.config.SessionCookieName, Value: value, Path: "/",
-		Expires: expires, MaxAge: maxAge, HttpOnly: true,
-		Secure: store.config.SessionCookieSecure, SameSite: http.SameSiteLaxMode,
-	}
+	return newBrowserSessionCookie(store.config.SessionCookieName, store.config.SessionCookieSecure, value, expires, now)
 }
 
 func (store *ServiceStore) clearSessionCookie(response http.ResponseWriter) {
-	//nolint:gosec // The deletion cookie follows the same constructor-enforced Secure policy as sessionCookie.
+	clearBrowserSessionCookie(response, store.config.SessionCookieName, store.config.SessionCookieSecure)
+}
+
+func newBrowserSessionCookie(name string, secure bool, value string, expires, now time.Time) *http.Cookie {
+	maxAge := max(int(expires.Sub(now)/time.Second), 1)
+	//nolint:gosec // The shared constructor enforces Secure unless insecure cookies are explicitly enabled for development/test.
+	return &http.Cookie{
+		Name: name, Value: value, Path: "/",
+		Expires: expires, MaxAge: maxAge, HttpOnly: true,
+		Secure: secure, SameSite: http.SameSiteLaxMode,
+	}
+}
+
+func clearBrowserSessionCookie(response http.ResponseWriter, name string, secure bool) {
+	//nolint:gosec // The deletion cookie follows the same constructor-enforced Secure policy as newBrowserSessionCookie.
 	http.SetCookie(response, &http.Cookie{
-		Name: store.config.SessionCookieName, Value: "", Path: "/",
+		Name: name, Value: "", Path: "/",
 		Expires: time.Unix(1, 0), MaxAge: -1, HttpOnly: true,
-		Secure: store.config.SessionCookieSecure, SameSite: http.SameSiteLaxMode,
+		Secure: secure, SameSite: http.SameSiteLaxMode,
 	})
 }
 
