@@ -64,6 +64,13 @@ type serviceStoreAccount struct {
 	AuthVersion   uint64 `gorm:"column:auth_version;not null;default:0"`
 }
 
+type serviceStoreAccountSummary struct {
+	ID            string `gorm:"column:id"`
+	Email         string `gorm:"column:email"`
+	Username      string `gorm:"column:username"`
+	EmailVerified bool   `gorm:"column:email_verified"`
+}
+
 func (serviceStoreAccount) TableName() string { return "auth_service_accounts" }
 
 type serviceStoreSession struct {
@@ -232,6 +239,40 @@ func (store *ServiceStore) FindByID(ctx context.Context, id string) (Account, er
 		return Account{}, serviceStoreReadError(err)
 	}
 	return accountFromServiceStore(row), nil
+}
+
+// ListAccountsAfter implements keyset pagination without COUNT or OFFSET. It
+// fetches one extra row to determine whether a next cursor is necessary.
+func (store *ServiceStore) ListAccountsAfter(ctx context.Context, afterID string, limit int) ([]AccountSummary, bool, error) {
+	if err := serviceStoreContextError(ctx); err != nil {
+		return nil, false, err
+	}
+	if store == nil || limit <= 0 || limit > AccountListMaxLimit || (afterID != "" && !validAccountCursorID(afterID)) {
+		return nil, false, ErrInvalidInput
+	}
+	query := store.query(ctx).Model(&serviceStoreAccount{}).
+		Select("id", "email", "username", "email_verified").
+		Order("id ASC").Limit(limit + 1)
+	if afterID != "" {
+		query = query.Where("id > ?", afterID)
+	}
+	var rows []serviceStoreAccountSummary
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, false, fmt.Errorf("auth: list account page: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	return accountSummaries(rows), hasMore, nil
+}
+
+func accountSummaries(rows []serviceStoreAccountSummary) []AccountSummary {
+	summaries := make([]AccountSummary, len(rows))
+	for i, row := range rows {
+		summaries[i] = AccountSummary{ID: row.ID, Email: row.Email, Username: row.Username, EmailVerified: row.EmailVerified}
+	}
+	return summaries
 }
 
 // CreatePasswordAccount is the host-policy implementation. The database unique
@@ -752,6 +793,7 @@ func isServiceStoreUniqueViolation(err error) bool {
 
 var (
 	_ AccountStore                        = (*ServiceStore)(nil)
+	_ AccountCursorLister                 = (*ServiceStore)(nil)
 	_ HostPolicy                          = (*ServiceStore)(nil)
 	_ BrowserSessionHost                  = (*ServiceStore)(nil)
 	_ AuthenticatedProviderIdentityLinker = (*ServiceStore)(nil)

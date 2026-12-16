@@ -68,6 +68,7 @@ type authHTTPPolicy struct {
 
 type runtimeProviderConfig struct {
 	Store                   string        `nflow:"store"`
+	ExposeAccountList       bool          `nflow:"expose_account_list"`
 	SQLitePath              string        `nflow:"sqlite_path" default:"./tmp/auth-dev.db"`
 	Sessions                string        `nflow:"sessions"`
 	Policy                  string        `nflow:"policy"`

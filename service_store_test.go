@@ -99,6 +99,42 @@ func TestServiceStoreSchemaReadinessRequiresExplicitMigration(t *testing.T) {
 	}
 }
 
+func TestServiceStoreListAccountsAfterUsesAccountTableAndBinaryOrder(t *testing.T) {
+	db, store := newServiceStoreTest(t, defaultServiceStoreTestConfig())
+	migrateServiceStoreTest(t, store)
+	for _, id := range []string{"acct_1", "acct-1", "acct.1", "acct1"} {
+		row := serviceStoreAccount{
+			ID: id, Email: id + "@example.test", Username: id, PasswordHash: "test-password-hash",
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("insert account %q: %v", id, err)
+		}
+	}
+	service := &Service{config: ServiceConfig{Accounts: store}}
+	firstPage, cursor, err := service.ListAccountsPage(context.Background(), "", 2)
+	if err != nil {
+		t.Fatalf("ListAccountsPage(first): %v", err)
+	}
+	if len(firstPage) != 2 || firstPage[0].ID != "acct-1" || firstPage[1].ID != "acct.1" || cursor == "" {
+		t.Fatalf("first page = %#v, cursor=%q; want acct-1, acct.1 and a next cursor", firstPage, cursor)
+	}
+	secondPage, nextCursor, err := service.ListAccountsPage(context.Background(), cursor, 2)
+	if err != nil {
+		t.Fatalf("ListAccountsPage(second): %v", err)
+	}
+	if len(secondPage) != 2 || secondPage[0].ID != "acct1" || secondPage[1].ID != "acct_1" || nextCursor != "" {
+		t.Fatalf("second page = %#v, cursor=%q; want acct1, acct_1 and no next cursor", secondPage, nextCursor)
+	}
+}
+
+func TestServiceStoreListAccountsAfterRejectsInvalidID(t *testing.T) {
+	_, store := newServiceStoreTest(t, defaultServiceStoreTestConfig())
+	migrateServiceStoreTest(t, store)
+	if _, _, err := store.ListAccountsAfter(context.Background(), "account\x00id", 1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ListAccountsAfter() error = %v, want ErrInvalidInput", err)
+	}
+}
+
 func TestServiceStoreRejectsInviteCodesWithoutInvitePolicy(t *testing.T) {
 	config := defaultServiceStoreTestConfig()
 	config.RejectUnconfiguredInviteCodes = true

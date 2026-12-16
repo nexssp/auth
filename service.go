@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/mail"
@@ -10,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -24,19 +27,20 @@ const (
 )
 
 var (
-	ErrAccountNotFound          = errors.New("account not found")
-	ErrAccountAlreadyExists     = errors.New("account already exists")
-	ErrInvalidCredentials       = errors.New("invalid email or password")
-	ErrEmailNotVerified         = errors.New("email verification is required")
-	ErrInvalidInput             = errors.New("invalid authentication input")
-	ErrVerificationUnavailable  = errors.New("email verification is unavailable")
-	ErrPasswordResetUnavailable = errors.New("password reset is unavailable")
-	ErrOAuthUnavailable         = errors.New("OAuth provider is unavailable")
-	ErrAccountLinkRequired      = errors.New("sign in to the existing account to link this provider")
-	ErrInvalidDesktopAuth       = errors.New("invalid or expired desktop authorization")
-	ErrVerificationModeUnset    = errors.New("host email verification mode must be explicitly configured")
-	ErrInvalidSecondFactor      = errors.New("invalid or expired second-factor challenge")
-	ErrSecondFactorUnavailable  = errors.New("second-factor authentication is unavailable")
+	ErrAccountNotFound           = errors.New("account not found")
+	ErrAccountAlreadyExists      = errors.New("account already exists")
+	ErrInvalidCredentials        = errors.New("invalid email or password")
+	ErrEmailNotVerified          = errors.New("email verification is required")
+	ErrInvalidInput              = errors.New("invalid authentication input")
+	ErrVerificationUnavailable   = errors.New("email verification is unavailable")
+	ErrPasswordResetUnavailable  = errors.New("password reset is unavailable")
+	ErrOAuthUnavailable          = errors.New("OAuth provider is unavailable")
+	ErrAccountLinkRequired       = errors.New("sign in to the existing account to link this provider")
+	ErrInvalidDesktopAuth        = errors.New("invalid or expired desktop authorization")
+	ErrVerificationModeUnset     = errors.New("host email verification mode must be explicitly configured")
+	ErrInvalidSecondFactor       = errors.New("invalid or expired second-factor challenge")
+	ErrSecondFactorUnavailable   = errors.New("second-factor authentication is unavailable")
+	ErrAccountListingUnavailable = errors.New("account listing is unavailable")
 )
 
 // EmailVerificationMode is a host-selected policy. There is intentionally no
@@ -64,6 +68,19 @@ type Account struct {
 	AuthVersion   uint64
 }
 
+// AccountSummary is the non-sensitive account representation returned by the
+// internal account-listing capability. It deliberately has no credential or
+// authentication-version fields.
+type AccountSummary struct {
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	Username      string `json:"username"`
+	EmailVerified bool   `json:"email_verified"`
+}
+
+// AccountListMaxLimit bounds one account-listing page for every implementation.
+const AccountListMaxLimit = 100
+
 // NewPasswordAccount is passed to the host persistence adapter. PasswordHash is
 // a bcrypt-compatible hash; the host owns uniqueness and bootstrap transactions.
 type NewPasswordAccount struct {
@@ -84,6 +101,13 @@ type AccountStore interface {
 	MarkEmailVerified(ctx context.Context, subject string) error
 	FindByProviderIdentity(ctx context.Context, provider, subject string) (Account, error)
 	LinkProviderIdentity(ctx context.Context, userID, provider, subject, emailAtLink string) error
+}
+
+// AccountCursorLister is an optional keyset account-listing capability. It must
+// return at most limit rows in a stable ID order after afterID, using the same
+// ordering semantics for filtering and sorting, and report whether more remain.
+type AccountCursorLister interface {
+	ListAccountsAfter(ctx context.Context, afterID string, limit int) ([]AccountSummary, bool, error)
 }
 
 // AuthenticatedProviderIdentityLinker conditionally links an identity only if
@@ -338,6 +362,90 @@ func (s *Service) verificationMode(ctx context.Context) (EmailVerificationMode, 
 // source of truth.
 func (s *Service) EmailVerificationMode(ctx context.Context) (EmailVerificationMode, error) {
 	return s.verificationMode(ctx)
+}
+
+// DefaultAccountListLimit is used when a cursor page omits its limit.
+const DefaultAccountListLimit = 25
+
+// ListAccountsPage returns a bounded, stable keyset page of non-sensitive
+// account summaries. The cursor is opaque to callers and empty for the first
+// page; hosts must authorize callers before invoking this host-internal API.
+func (s *Service) ListAccountsPage(ctx context.Context, cursor string, limit int) ([]AccountSummary, string, error) {
+	if limit == 0 {
+		limit = DefaultAccountListLimit
+	}
+	if limit < 1 || limit > AccountListMaxLimit {
+		return nil, "", ErrInvalidInput
+	}
+	if s == nil {
+		return nil, "", ErrAccountListingUnavailable
+	}
+	afterID, err := decodeAccountCursor(cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	lister, ok := s.config.Accounts.(AccountCursorLister)
+	if !ok {
+		return nil, "", ErrAccountListingUnavailable
+	}
+	rows, hasMore, err := lister.ListAccountsAfter(ctx, afterID, limit)
+	if err != nil {
+		return nil, "", fmt.Errorf("auth: list account page: %w", err)
+	}
+	if len(rows) > limit || (hasMore && len(rows) == 0) {
+		return nil, "", ErrAccountListingUnavailable
+	}
+	seenIDs := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if !validAccountCursorID(row.ID) || row.ID == afterID {
+			return nil, "", ErrAccountListingUnavailable
+		}
+		if _, exists := seenIDs[row.ID]; exists {
+			return nil, "", ErrAccountListingUnavailable
+		}
+		seenIDs[row.ID] = struct{}{}
+	}
+	if !hasMore || len(rows) == 0 {
+		return rows, "", nil
+	}
+	nextCursor, err := encodeAccountCursor(rows[len(rows)-1].ID)
+	if err != nil {
+		return nil, "", err
+	}
+	return rows, nextCursor, nil
+}
+
+func encodeAccountCursor(id string) (string, error) {
+	if !validAccountCursorID(id) {
+		return "", ErrInvalidInput
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(id)), nil
+}
+
+func validAccountCursorID(id string) bool {
+	if id == "" || len(id) > 255 || !utf8.ValidString(id) {
+		return false
+	}
+	for _, character := range id {
+		if unicode.IsControl(character) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeAccountCursor(cursor string) (string, error) {
+	if cursor == "" {
+		return "", nil
+	}
+	if len(cursor) > 512 {
+		return "", ErrInvalidInput
+	}
+	id, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil || !validAccountCursorID(string(id)) || base64.RawURLEncoding.EncodeToString(id) != cursor {
+		return "", ErrInvalidInput
+	}
+	return string(id), nil
 }
 
 // RegisterPassword creates a password account only after the host's eligibility

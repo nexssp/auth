@@ -84,6 +84,8 @@ The host owns session-cookie issuance and must rotate the session identifier on 
 
 Derive the current account from a validated host session. Never trust caller-supplied identity headers, tenant IDs, workspace IDs, roles, or forwarded-IP headers. Configure the trusted-proxy chain before using client IPs for rate limits. This package does not decide tenant membership, tenant-to-database routing, workspace/project access, roles, or resource permissions; authorize each operation in the host using current server-side state.
 
+The optional `auth.account_list` capability returns account IDs, emails, usernames, and email-verification status. It is internal and disabled by default. When a host explicitly enables it, validate the active server-side session and the host's administrator role or permission before invocation. This package does not perform that authorization; never expose the action directly as a public route or rely on caller-supplied identity or role claims.
+
 ## Registration, email, and OAuth
 
 The host `HostPolicy` is responsible for invites, terms acceptance, signup eligibility, first-admin creation, and email-verification mode. Keep those decisions and account persistence in one transaction. The host owns sender identity, canonical reset/verification links, delivery retries, abuse throttling, and suppression policy. The Auth NFlow host runtime supplies its SMTP adapter and embedded templates for password reset, email verification, and login codes; NFlow's generic `template.render` action only renders data and is not an email delivery path. The generic service avoids revealing whether an account exists for reset and resend requests, but the host must keep timing and delivery behavior from reintroducing an oracle.

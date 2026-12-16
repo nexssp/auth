@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1595,5 +1596,102 @@ func TestOAuthDesktopProviderCallbackRedirectsLoopbackAndIssuesSeparateBearer(t 
 	}
 	if err := h.service.StartBrowserSession(context.Background(), Account{}); err == nil {
 		t.Fatal("empty browser identity unexpectedly succeeded")
+	}
+}
+
+type fixedAccountCursorLister struct {
+	*memoryAccounts
+	rows    []AccountSummary
+	hasMore bool
+}
+
+func (lister fixedAccountCursorLister) ListAccountsAfter(_ context.Context, _ string, _ int) ([]AccountSummary, bool, error) {
+	return lister.rows, lister.hasMore, nil
+}
+
+func TestListAccountsPageRejectsInvalidListerPages(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		rows    []AccountSummary
+		hasMore bool
+		limit   int
+		afterID string
+	}{
+		{
+			name:  "oversized page",
+			rows:  []AccountSummary{{ID: "account-a"}, {ID: "account-b"}},
+			limit: 1,
+		},
+		{
+			name:    "empty page with more rows",
+			hasMore: true,
+			limit:   1,
+		},
+		{
+			name:  "empty account ID",
+			rows:  []AccountSummary{{ID: ""}},
+			limit: 1,
+		},
+		{
+			name:  "oversized account ID",
+			rows:  []AccountSummary{{ID: strings.Repeat("x", 256)}},
+			limit: 1,
+		},
+		{
+			name:  "duplicate IDs",
+			rows:  []AccountSummary{{ID: "account-a"}, {ID: "account-a"}},
+			limit: 2,
+		},
+		{
+			name:    "row does not advance cursor",
+			afterID: "account-a",
+			rows:    []AccountSummary{{ID: "account-a"}},
+			hasMore: true,
+			limit:   1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := &Service{config: ServiceConfig{Accounts: fixedAccountCursorLister{memoryAccounts: newMemoryAccounts(), rows: test.rows, hasMore: test.hasMore}}}
+			cursor := ""
+			if test.afterID != "" {
+				encoded, err := encodeAccountCursor(test.afterID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cursor = encoded
+			}
+			if _, _, err := service.ListAccountsPage(context.Background(), cursor, test.limit); !errors.Is(err, ErrAccountListingUnavailable) {
+				t.Fatalf("ListAccountsPage() error = %v, want ErrAccountListingUnavailable", err)
+			}
+		})
+	}
+}
+
+func TestListAccountsPageRejectsMalformedCursors(t *testing.T) {
+	tests := []struct {
+		name   string
+		cursor string
+	}{
+		{name: "NUL byte", cursor: base64.RawURLEncoding.EncodeToString([]byte("account\x00id"))},
+		{name: "control byte", cursor: base64.RawURLEncoding.EncodeToString([]byte("account\x1fid"))},
+		{name: "invalid UTF-8", cursor: base64.RawURLEncoding.EncodeToString([]byte{0xff})},
+		{name: "noncanonical base64", cursor: "YR"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service := &Service{config: ServiceConfig{Accounts: fixedAccountCursorLister{memoryAccounts: newMemoryAccounts()}}}
+			if _, _, err := service.ListAccountsPage(context.Background(), test.cursor, 1); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ListAccountsPage() error = %v, want ErrInvalidInput", err)
+			}
+		})
+	}
+}
+
+func TestListAccountsPageRejectsInvalidLimits(t *testing.T) {
+	service := &Service{config: ServiceConfig{Accounts: fixedAccountCursorLister{memoryAccounts: newMemoryAccounts()}}}
+	for _, limit := range []int{-1, AccountListMaxLimit + 1} {
+		if _, _, err := service.ListAccountsPage(context.Background(), "", limit); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("ListAccountsPage(limit=%d) error = %v, want ErrInvalidInput", limit, err)
+		}
 	}
 }

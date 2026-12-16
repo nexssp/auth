@@ -73,6 +73,62 @@ func TestCurrentSessionActionClassifiesLookupTimeout(t *testing.T) {
 	}
 }
 
+func TestAccountListActionInvokesServiceDirectly(t *testing.T) {
+	h := newServiceHarness(t, VerificationDisabled, nil)
+	afterID := "account-a"
+	cursor, err := encodeAccountCursor(afterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lister := &recordingAccountCursorLister{
+		memoryAccounts: h.accounts,
+		rows: []AccountSummary{{
+			ID: "account-b", Email: "listed@example.test", Username: "listed", EmailVerified: true,
+		}},
+		hasMore: true,
+	}
+	h.service.config.Accounts = lister
+
+	act := NewAccountListAction(h.service)
+	meta := act.GetMeta()
+	if meta.Name != "auth.account_list" || !meta.IsInternal() || meta.Timeout != accountListActionTimeout {
+		t.Fatalf("action metadata = %+v", meta)
+	}
+	if bindings := act.GetBindings(); len(bindings) != 0 {
+		t.Fatalf("account-list action unexpectedly has route bindings: %#v", bindings)
+	}
+
+	got, err := act.Do(context.Background(), AccountListRequest{Cursor: cursor, Limit: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lister.afterID != afterID || lister.limit != 7 {
+		t.Fatalf("lister received afterID=%q limit=%d", lister.afterID, lister.limit)
+	}
+	wantAccount := ListedAccount{AccountID: "account-b", Email: "listed@example.test", Username: "listed", EmailVerified: true}
+	if len(got.Rows) != 1 || got.Rows[0] != wantAccount {
+		t.Fatalf("response rows = %+v, want [%+v]", got.Rows, wantAccount)
+	}
+	nextID, err := decodeAccountCursor(got.NextCursor)
+	if err != nil || nextID != "account-b" {
+		t.Fatalf("next cursor decoded to %q, err=%v", nextID, err)
+	}
+}
+
+type recordingAccountCursorLister struct {
+	*memoryAccounts
+	afterID string
+	limit   int
+	rows    []AccountSummary
+	hasMore bool
+}
+
+func (lister *recordingAccountCursorLister) ListAccountsAfter(_ context.Context, afterID string, limit int) ([]AccountSummary, bool, error) {
+	lister.afterID = afterID
+	lister.limit = limit
+	return lister.rows, lister.hasMore, nil
+}
+
 type contextErrorSessions struct{}
 
 func (contextErrorSessions) EstablishBrowserSession(context.Context, BrowserSession) error {

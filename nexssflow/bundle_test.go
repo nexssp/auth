@@ -23,6 +23,9 @@ import (
 	"github.com/nexssp/kernel/action"
 	"github.com/nexssp/kernel/xctx"
 	"github.com/nexssp/transport"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/nexssp/auth"
 )
@@ -41,6 +44,37 @@ func TestNewBundleRequiresBoundaryForCredentialActions(t *testing.T) {
 	}
 	if got := bundle.Libraries[0].Actions[0].Describe().Name; got != "auth.current_session" {
 		t.Fatalf("session-only action = %q", got)
+	}
+}
+
+func TestAccountListingRequiresExplicitBundleOptIn(t *testing.T) {
+	findAccountList := func(bundle compiler.Bundle) action.AnyAction {
+		for _, candidate := range bundle.Libraries[0].Actions {
+			if candidate.Describe().Name == "auth.account_list" {
+				return candidate
+			}
+		}
+		return nil
+	}
+	if findAccountList(Bundle(nil)) != nil {
+		t.Fatal("default Auth bundle exposed account listing")
+	}
+	accountList := findAccountList(Bundle(map[string]string{"expose_account_list": "true"}))
+	if accountList == nil {
+		t.Fatal("explicit account-list opt-in did not expose the internal action")
+	}
+	if !accountList.Describe().IsInternal() {
+		t.Fatal("account-list action is not marked internal")
+	}
+}
+
+func TestBundleRejectsMalformedOptionsWithoutConfiguredStore(t *testing.T) {
+	bundle := Bundle(map[string]string{"expose_account_list": "not-a-bool"})
+	if len(bundle.ServiceProviders) != 1 || bundle.ServiceProviders[0].ID != "auth.provider.invalid_configuration" {
+		t.Fatalf("malformed options did not install invalid-configuration provider: %#v", bundle.ServiceProviders)
+	}
+	if _, _, err := bundle.ServiceProviders[0].New(context.Background(), nil); err == nil {
+		t.Fatal("invalid-configuration provider did not surface malformed options")
 	}
 }
 
@@ -182,15 +216,15 @@ func TestAuthPipelineRejectsInvalidEmailBeforeCallingBoundary(t *testing.T) {
 func TestLifecycleExampleExecutesThroughFlowRunnerWithFakeHost(t *testing.T) {
 	service, store, policy, sessions, mail := newFlowTestService(t, auth.VerificationOptional)
 	boundary := &flowTestBoundary{}
-	bundle := Bundle(nil)
+	bundle := Bundle(map[string]string{"expose_account_list": "true"})
 	if err := compiler.ValidateBundle(bundle); err != nil {
 		t.Fatal(err)
 	}
-	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 19 {
+	if bundle.ID != BundleID || len(bundle.Libraries) != 1 || bundle.Libraries[0].Name != LibraryName || len(bundle.Libraries[0].Actions) != 20 {
 		t.Fatalf("bundle registration = %#v", bundle)
 	}
 	wantActions := []string{
-		"auth.current_session", "auth.register", "auth.login", "auth.login_mfa", "auth.second_factor_settings_set", "auth.logout",
+		"auth.current_session", "auth.account_list", "auth.register", "auth.login", "auth.login_mfa", "auth.second_factor_settings_set", "auth.logout",
 		"auth.password_forgot", "auth.password_reset", "auth.email_verify", "auth.email_resend",
 		"auth.api_key_new", "auth.api_key_parse", "auth.api_key_authorization_digest",
 		"auth.api_key_authorization_verify", "auth.api_key_reveal_once", "auth.api_key_active",
@@ -421,6 +455,167 @@ func TestLoginRequiresAndCompletesSecondFactorBeforeSession(t *testing.T) {
 	}
 	if got := boundary.calls(); len(got) != len(wantCalls) || got[0] != wantCalls[0] || got[1] != wantCalls[1] {
 		t.Fatalf("MFA request boundary calls = %#v, want %#v", got, wantCalls)
+	}
+}
+
+func TestEmailMFARequiresChallengeCookieAndEstablishesSessionAfterCode(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get underlying database: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	store, err := auth.NewServiceStore(db, auth.ServiceStoreConfig{
+		EmailVerificationMode: auth.VerificationOptional,
+		RegistrationEnabled:   true,
+		SessionAbsoluteLife:   time.Hour,
+		SessionIdleLife:       30 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewServiceStore(): %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate(): %v", err)
+	}
+	const email = "real-mfa@example.test"
+	const username = "real-mfa-user"
+	passwordHash, err := auth.HashPassword("real-mfa-test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.CreatePasswordAccount(ctx, auth.RegistrationAttempt{Email: email, Username: username}, auth.NewPasswordAccount{
+		Email: email, Username: username, PasswordHash: passwordHash,
+	})
+	if err != nil {
+		t.Fatalf("CreatePasswordAccount(): %v", err)
+	}
+	if err := store.MarkEmailVerified(ctx, account.ID); err != nil {
+		t.Fatalf("MarkEmailVerified(): %v", err)
+	}
+	if err := store.SetSecondFactorEnabled(ctx, account.ID, "email", true); err != nil {
+		t.Fatalf("SetSecondFactorEnabled(): %v", err)
+	}
+	emails := &flowTestEmails{}
+	factor, err := auth.NewEmailCodeMFAProvider(store.EmailMFAChallenges(), emails, []byte(strings.Repeat("m", 32)))
+	if err != nil {
+		t.Fatalf("NewEmailCodeMFAProvider(): %v", err)
+	}
+	service, err := auth.NewService(auth.ServiceConfig{
+		Accounts: store, Policy: store, BrowserSessions: store,
+		BrowserSessionLifetime: func(context.Context, auth.Account) (time.Duration, error) { return time.Hour, nil },
+		Emails:                 emails, SecondFactor: factor, SecondFactorSettings: store,
+		PasswordResetTokens: store.PasswordResetTokens(), EmailVerifyTokens: store.EmailVerificationTokens(),
+	})
+	if err != nil {
+		t.Fatalf("NewService(): %v", err)
+	}
+	boundary := &flowTestBoundary{}
+	bundle, err := NewBundleWithBoundary(service, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := buildFlowConfig(t, bundle)
+	runtimeCtx, err := WithRuntimeDependencies(ctx, service, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withAuthExchange := func(ctx context.Context) context.Context {
+		exchange, ok := transport.HTTPExchangeFromContext(ctx)
+		if !ok {
+			t.Fatal("test request is missing its transport HTTP exchange")
+		}
+		return auth.WithHTTPExchange(ctx, exchange.Request, exchange.Response)
+	}
+	source, err := fs.ReadFile(bundle.Fixtures, "examples/auth_full_lifecycle.nflow")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noCookieCtx := flowTestHTTPContext(runtimeCtx)
+	_, err = runner.Execute(noCookieCtx, config, string(source), "auth_full_lifecycle.nflow", map[string]any{
+		"operation": "login_mfa", "credentials": map[string]any{"code": "000000"},
+	})
+	if err == nil {
+		t.Fatal("MFA verification without the challenge cookie was accepted")
+	}
+	if _, active, sessionErr := store.CurrentBrowserSession(withAuthExchange(noCookieCtx)); sessionErr != nil || active {
+		t.Fatalf("cookie-less MFA bypass established session: active=%v err=%v", active, sessionErr)
+	}
+
+	loginCtx := flowTestHTTPContext(runtimeCtx)
+	login := executeLifecycle(loginCtx, t, config, "login", map[string]any{ //nolint:gosec // synthetic credentials exist only in this test
+		"identifier": email, "password": "real-mfa-test-password", "turnstile_token": "real-mfa-login-turnstile",
+	})
+	var loginOutput loginResponse
+	decodeOutput(t, login.Output, &loginOutput)
+	if loginOutput.Authenticated || !loginOutput.ChallengeRequired || loginOutput.ChallengeMethod != "email" {
+		t.Fatalf("real email MFA login output = %#v", loginOutput)
+	}
+	challengeCookie := secondFactorChallengeCookieFromResponse(loginCtx, t)
+	if _, active, sessionErr := store.CurrentBrowserSession(withAuthExchange(loginCtx)); sessionErr != nil || active {
+		t.Fatalf("password login established session before email MFA: active=%v err=%v", active, sessionErr)
+	}
+	emails.mu.Lock()
+	var code string
+	for _, message := range emails.messages {
+		if message.Kind == auth.EmailLoginCode {
+			code = message.Code
+		}
+	}
+	emails.mu.Unlock()
+	if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+		t.Fatalf("email MFA code = %q, want six digits", code)
+	}
+
+	verifyCtx := flowTestHTTPContextWithCookie(runtimeCtx, challengeCookie)
+	verified := executeLifecycle(verifyCtx, t, config, "login_mfa", map[string]any{ //nolint:gosec // synthetic Turnstile input exists only in this test
+		"code": code, "turnstile_token": "real-mfa-verify-turnstile",
+	})
+	var verifyOutput mfaVerifyResponse
+	decodeOutput(t, verified.Output, &verifyOutput)
+	if !verifyOutput.Authenticated || verifyOutput.CredentialType != "browser_session" {
+		t.Fatalf("real email MFA verification output = %#v", verifyOutput)
+	}
+	assertSecondFactorChallengeCookieCleared(verifyCtx, t)
+	response, ok := verifyCtx.Value(flowTestResponseRecorderKey{}).(*httptest.ResponseRecorder)
+	if !ok {
+		t.Fatalf("verification response recorder type = %T", verifyCtx.Value(flowTestResponseRecorderKey{}))
+	}
+	var sessionCookie *http.Cookie
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name != secondFactorChallengeCookieName && cookie.Value != "" {
+			sessionCookie = cookie
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("verified MFA response did not establish a browser-session cookie")
+	}
+	sessionCtx := flowTestHTTPContextWithCookie(runtimeCtx, sessionCookie)
+	activeSession, active, err := store.CurrentBrowserSession(withAuthExchange(sessionCtx))
+	if err != nil || !active || activeSession.Subject != account.ID {
+		t.Fatalf("verified browser session = (session=%#v, active=%v, err=%v)", activeSession, active, err)
+	}
+
+	replayCtx := flowTestHTTPContextWithCookie(runtimeCtx, challengeCookie)
+	_, replayErr := runner.Execute(replayCtx, config, string(source), "auth_full_lifecycle.nflow", map[string]any{
+		"operation": "login_mfa", "credentials": map[string]any{"code": code},
+	})
+	if replayErr == nil {
+		t.Fatal("consumed email MFA challenge was accepted again")
+	}
+	replayResponse, ok := replayCtx.Value(flowTestResponseRecorderKey{}).(*httptest.ResponseRecorder)
+	if !ok {
+		t.Fatalf("replay response recorder type = %T", replayCtx.Value(flowTestResponseRecorderKey{}))
+	}
+	for _, cookie := range replayResponse.Result().Cookies() {
+		if cookie.Name != secondFactorChallengeCookieName && cookie.Value != "" {
+			t.Fatalf("replayed MFA challenge issued a browser session cookie: %#v", cookie)
+		}
 	}
 }
 

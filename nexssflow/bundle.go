@@ -63,6 +63,15 @@ func Bundle(opts map[string]string) compiler.Bundle {
 			"auth.email_resend", "Request an email-verification message without revealing account state", newEmailResendAction,
 		),
 	}
+	accountListConfig, accountListConfigErr := compiler.Decode[runtimeProviderConfig](opts)
+	if accountListConfigErr == nil && accountListConfig.ExposeAccountList {
+		actions = append(actions, runtimeAction[auth.AccountListRequest, auth.AccountListResponse](
+			"auth.account_list", "List non-sensitive account summaries for a host-authorized administrator",
+			func(service *auth.Service, _ ActionBoundary) action.AnyAction {
+				return auth.NewAccountListAction(service)
+			},
+		))
+	}
 	actions = append(actions, apiKeyActions()...)
 	hasConfiguredProviders := opts != nil && opts["store"] != ""
 	if !hasConfiguredProviders {
@@ -75,7 +84,10 @@ func Bundle(opts map[string]string) compiler.Bundle {
 		ArgSchemas:   apiKeyArgSchemas(),
 		WrapPipeline: bridgeAuthRuntimePipeline,
 	}
-	if hasConfiguredProviders {
+	if accountListConfigErr != nil {
+		bundle.ServiceProviders = []contracts.ServiceProvider{invalidRuntimeConfigurationProvider(accountListConfigErr)}
+		bundle.RequiredServices = []string{ServiceSlotService, thttpflow.HTTPMiddlewareServiceSlot(ServiceSlotHTTPMiddlewareName)}
+	} else if hasConfiguredProviders {
 		providers, required, err := runtimeProviderBundles(opts)
 		if err != nil {
 			providers = []contracts.ServiceProvider{invalidRuntimeConfigurationProvider(err)}
