@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -123,10 +122,15 @@ type ServiceStore struct {
 
 var cookieNamePattern = regexp.MustCompile(`^[!#$%&'*+.^_\x60|~0-9A-Za-z-]+$`)
 
-// NewServiceStore validates configuration but performs no database writes.
+// NewServiceStore validates configuration but performs no database writes. The
+// GORM database must enable TranslateError for driver-independent duplicate handling.
 func NewServiceStore(db *gorm.DB, config ServiceStoreConfig) (*ServiceStore, error) {
 	if db == nil {
 		return nil, errors.New("auth: service store requires a GORM database")
+	}
+	gormConfig := db.Config
+	if gormConfig == nil || !gormConfig.TranslateError {
+		return nil, errors.New("auth: service store requires GORM TranslateError: true")
 	}
 	if !config.EmailVerificationMode.valid() {
 		return nil, ErrVerificationModeUnset
@@ -791,18 +795,7 @@ func accountFromServiceStore(row serviceStoreAccount) Account {
 }
 
 func isServiceStoreUniqueViolation(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, gorm.ErrDuplicatedKey) {
-		return true
-	}
-	sqliteErr, ok := errors.AsType[sqlite3.Error](err)
-	if ok {
-		return sqliteErr.ExtendedCode == sqlite3.ErrConstraintUnique || sqliteErr.ExtendedCode == sqlite3.ErrConstraintPrimaryKey
-	}
-	var sqlState interface{ SQLState() string }
-	return errors.As(err, &sqlState) && sqlState.SQLState() == "23505"
+	return errors.Is(err, gorm.ErrDuplicatedKey)
 }
 
 var (

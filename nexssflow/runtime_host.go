@@ -480,7 +480,7 @@ func migrateServiceStoreFromEnvironment(ctx context.Context) error {
 }
 
 func openPostgres(ctx context.Context, databaseURL string) (db *gorm.DB, sqlDB *sql.DB, err error) {
-	db, err = gorm.Open(postgres.Open(databaseURL), &gorm.Config{})
+	db, err = gorm.Open(postgres.Open(databaseURL), &gorm.Config{TranslateError: true})
 	if err != nil {
 		return nil, nil, err
 	}

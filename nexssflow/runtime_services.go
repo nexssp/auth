@@ -214,7 +214,7 @@ func buildRuntimeServiceProviders(cfg runtimeProviderConfig, mode auth.EmailVeri
 				if pathErr != nil {
 					return nil, nil, pathErr
 				}
-				db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+				db, err := gorm.Open(sqlite.Open(path), &gorm.Config{TranslateError: true})
 				if err != nil {
 					return nil, nil, fmt.Errorf("open SQLite Auth store: %w", err)
 				}

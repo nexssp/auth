@@ -7,8 +7,7 @@ require (
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
-	github.com/mattn/go-sqlite3 v1.14.53
-	github.com/nexssp/flow v0.123.0
+	github.com/nexssp/flow v0.127.0
 	github.com/nexssp/kernel v1.1.1
 	github.com/nexssp/testkit v0.12.0
 	github.com/nexssp/transport v0.26.0
@@ -36,6 +35,7 @@ require (
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/jinzhu/now v1.1.5 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
+	github.com/mattn/go-sqlite3 v1.14.53 // indirect
 	github.com/nexssp/validation v0.7.0 // indirect
 	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nexssp/flow/compiler"
+	schemaext "github.com/nexssp/flow/extensions/schema"
 	"github.com/nexssp/flow/native"
 	"github.com/nexssp/flow/runner"
 	"github.com/nexssp/transport/thttp"
@@ -37,17 +38,20 @@ func TestBundleExportsAuthRouteSourceModule(t *testing.T) {
 		t.Fatalf("compile imported auth routes: %v", err)
 	}
 
-	wantRoutes := map[string]thttp.HTTPRoute{
-		"auth_current_session":            {Method: "GET", Path: "/auth/session"},
-		"auth_register":                   {Method: "POST", Path: "/auth/register"},
-		"auth_login":                      {Method: "POST", Path: "/auth/login"},
-		"auth_login_mfa":                  {Method: "POST", Path: "/auth/login/mfa"},
-		"auth_second_factor_settings_set": {Method: "PUT", Path: "/auth/mfa/settings"},
-		"auth_logout":                     {Method: "POST", Path: "/auth/logout"},
-		"auth_password_forgot":            {Method: "POST", Path: "/auth/password/forgot"},
-		"auth_password_reset":             {Method: "POST", Path: "/auth/password/reset"},
-		"auth_email_verify":               {Method: "POST", Path: "/auth/email/verify"},
-		"auth_email_resend":               {Method: "POST", Path: "/auth/email/resend"},
+	wantRoutes := map[string]struct {
+		route      thttp.HTTPRoute
+		jsonSchema bool
+	}{
+		"auth_current_session":            {route: thttp.HTTPRoute{Method: "GET", Path: "/auth/session"}},
+		"auth_register":                   {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/register"}, jsonSchema: true},
+		"auth_login":                      {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/login"}, jsonSchema: true},
+		"auth_login_mfa":                  {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/login/mfa"}, jsonSchema: true},
+		"auth_second_factor_settings_set": {route: thttp.HTTPRoute{Method: "PUT", Path: "/auth/mfa/settings"}, jsonSchema: true},
+		"auth_logout":                     {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/logout"}},
+		"auth_password_forgot":            {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/password/forgot"}, jsonSchema: true},
+		"auth_password_reset":             {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/password/reset"}, jsonSchema: true},
+		"auth_email_verify":               {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/email/verify"}, jsonSchema: true},
+		"auth_email_resend":               {route: thttp.HTTPRoute{Method: "POST", Path: "/auth/email/resend"}, jsonSchema: true},
 	}
 	for name, want := range wantRoutes {
 		t.Run(name, func(t *testing.T) {
@@ -55,16 +59,33 @@ func TestBundleExportsAuthRouteSourceModule(t *testing.T) {
 			if !ok {
 				t.Fatalf("included route pipeline %q was not registered", name)
 			}
-			bindings := act.GetBindings()
-			if len(bindings) != 1 {
-				t.Fatalf("route bindings = %v, want exactly one", bindings)
+			var gotRoute *thttp.HTTPRoute
+			gotJSONSchema := false
+			for _, binding := range act.GetBindings() {
+				switch typed := binding.(type) {
+				case thttp.HTTPRoute:
+					if gotRoute != nil {
+						t.Fatalf("pipeline has multiple HTTP route bindings: %v", act.GetBindings())
+					}
+					got := typed
+					gotRoute = &got
+				case schemaext.JSONSchemaBinding:
+					if gotJSONSchema {
+						t.Fatal("pipeline has multiple JSON-schema bindings")
+					}
+					gotJSONSchema = true
+				default:
+					t.Fatalf("unexpected pipeline binding %T (%v)", binding, binding)
+				}
 			}
-			got, ok := bindings[0].(thttp.HTTPRoute)
-			if !ok {
-				t.Fatalf("route binding type = %T, want thttp.HTTPRoute", bindings[0])
+			if gotRoute == nil {
+				t.Fatal("pipeline has no HTTP route binding")
 			}
-			if got != want {
-				t.Fatalf("route = %#v, want %#v", got, want)
+			if gotJSONSchema != want.jsonSchema {
+				t.Fatalf("JSON-schema binding = %t, want %t", gotJSONSchema, want.jsonSchema)
+			}
+			if *gotRoute != want.route {
+				t.Fatalf("route = %#v, want %#v", *gotRoute, want.route)
 			}
 		})
 	}

@@ -460,7 +460,7 @@ func TestLoginRequiresAndCompletesSecondFactorBeforeSession(t *testing.T) {
 
 func TestEmailMFARequiresChallengeCookieAndEstablishesSessionAfterCode(t *testing.T) {
 	ctx := context.Background()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent), TranslateError: true})
 	if err != nil {
 		t.Fatalf("open SQLite database: %v", err)
 	}

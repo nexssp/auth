@@ -18,7 +18,7 @@ import (
 func newServiceStoreTest(t *testing.T, config ServiceStoreConfig) (*gorm.DB, *ServiceStore) {
 	t.Helper()
 	dsn := "file:" + uuid.NewString() + "?mode=memory&cache=shared"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent), TranslateError: true})
 	if err != nil {
 		t.Fatalf("open SQLite database: %v", err)
 	}
@@ -173,6 +173,35 @@ func TestServiceStoreDuplicateEmailAndUsernameAreTyped(t *testing.T) {
 	}
 }
 
+func TestServiceStoreUniqueViolationRequiresTranslatedGORMError(t *testing.T) {
+	if !isServiceStoreUniqueViolation(gorm.ErrDuplicatedKey) {
+		t.Fatal("GORM ErrDuplicatedKey was not recognized")
+	}
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get underlying database: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.Exec("CREATE TABLE unique_values (value TEXT UNIQUE)").Error; err != nil {
+		t.Fatalf("create unique table: %v", err)
+	}
+	if err := db.Exec("INSERT INTO unique_values (value) VALUES ('duplicate')").Error; err != nil {
+		t.Fatalf("insert first value: %v", err)
+	}
+	duplicateErr := db.Exec("INSERT INTO unique_values (value) VALUES ('duplicate')").Error
+	if duplicateErr == nil {
+		t.Fatal("second insert unexpectedly succeeded")
+	}
+	if isServiceStoreUniqueViolation(duplicateErr) {
+		t.Fatalf("raw SQLite uniqueness error %T was classified as a translated GORM duplicate", duplicateErr)
+	}
+}
+
 func TestServiceStoreRegistrationAndTermsPolicy(t *testing.T) {
 	config := defaultServiceStoreTestConfig()
 	config.TermsRequired = true
@@ -222,6 +251,26 @@ func TestNewServiceStoreRejectsUnsafeConfiguration(t *testing.T) {
 	store, err = NewServiceStore(db, insecure)
 	if err != nil || store.config.SessionCookieSecure {
 		t.Fatalf("explicit insecure test configuration = (store=%v, err=%v)", store, err)
+	}
+}
+
+func TestNewServiceStoreRequiresTranslateError(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get underlying database: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	config := defaultServiceStoreTestConfig()
+	if _, err := NewServiceStore(db, config); err == nil || !strings.Contains(err.Error(), "TranslateError: true") {
+		t.Fatalf("NewServiceStore() with TranslateError disabled returned %v, want a TranslateError configuration error", err)
+	}
+	db.TranslateError = true
+	if _, err := NewServiceStore(db, config); err != nil {
+		t.Fatalf("NewServiceStore() with TranslateError enabled: %v", err)
 	}
 }
 
