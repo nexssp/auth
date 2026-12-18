@@ -93,6 +93,12 @@ type NewPasswordAccount struct {
 // AccountStore is the application persistence seam. UpdatePasswordAndRevokeAuth
 // must atomically update the password, increment its session version, revoke
 // desktop credentials, and invalidate outstanding desktop exchanges/reset links.
+// MarkEmailVerified must be idempotent when the account's email is already
+// verified (returning nil rather than ErrAccountNotFound). Both
+// UpdatePasswordAndRevokeAuth and MarkEmailVerified must participate in any
+// transaction carried by ctx (such as the callbackCtx from
+// OneTimeTokenStore.ConsumeOneTimeToken) because ResetPassword invokes both
+// inside one password-reset consume callback.
 type AccountStore interface {
 	FindByIdentifier(ctx context.Context, identifier string) (Account, error)
 	FindByEmail(ctx context.Context, email string) (Account, error)
@@ -683,7 +689,9 @@ func (s *Service) RequestPasswordReset(ctx context.Context, email string) error 
 }
 
 // ResetPassword atomically consumes the one-time token with the host's password
-// update/revocation transaction.
+// update, auth revocation, and email-verification confirmation. Because the
+// reset token is delivered to the account's saved email address, completing a
+// reset proves control of that address.
 func (s *Service) ResetPassword(ctx context.Context, token, password, confirmation string) error {
 	if s.config.PasswordResetTokens.Store == nil {
 		return ErrPasswordResetUnavailable
@@ -696,7 +704,10 @@ func (s *Service) ResetPassword(ctx context.Context, token, password, confirmati
 		if err != nil {
 			return fmt.Errorf("auth: hash replacement password: %w", err)
 		}
-		return s.config.Accounts.UpdatePasswordAndRevokeAuth(callbackCtx, subject, hash)
+		if updateErr := s.config.Accounts.UpdatePasswordAndRevokeAuth(callbackCtx, subject, hash); updateErr != nil {
+			return updateErr
+		}
+		return s.config.Accounts.MarkEmailVerified(callbackCtx, subject)
 	})
 }
 

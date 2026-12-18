@@ -693,6 +693,60 @@ func TestPasswordResetUsesSingleUseTokenAndVersionedRevocation(t *testing.T) {
 	}
 }
 
+func TestPasswordResetVerifiesUnverifiedEmailAndUnblocksRequiredLogin(t *testing.T) {
+	ctx := t.Context()
+	h := newServiceHarness(t, VerificationRequired, nil)
+	account, err := h.service.RegisterPassword(ctx, RegistrationAttempt{
+		Email: "unverified@example.test", Username: "unverified", TermsAccepted: true,
+	}, testPassword, testPassword)
+	if err != nil {
+		t.Fatalf("RegisterPassword(): %v", err)
+	}
+	if account.EmailVerified {
+		t.Fatal("newly registered account under VerificationRequired started verified")
+	}
+	if _, err := h.service.AuthenticatePassword(ctx, account.Email, testPassword); !errors.Is(err, ErrEmailNotVerified) {
+		t.Fatalf("AuthenticatePassword() before reset error = %v, want ErrEmailNotVerified", err)
+	}
+
+	if err := h.service.RequestPasswordReset(ctx, account.Email); err != nil {
+		t.Fatalf("RequestPasswordReset(): %v", err)
+	}
+	message, ok := h.emails.latest(EmailPasswordReset)
+	if !ok || message.Token == "" {
+		t.Fatal("reset notification missing token")
+	}
+	if err := h.service.ResetPassword(ctx, message.Token, "another-long-password", "another-long-password"); err != nil {
+		t.Fatalf("ResetPassword(): %v", err)
+	}
+	updated, err := h.accounts.FindByID(ctx, account.ID)
+	if err != nil {
+		t.Fatalf("FindByID(): %v", err)
+	}
+	if !updated.EmailVerified {
+		t.Fatal("ResetPassword() did not mark the account email verified")
+	}
+	if updated.AuthVersion != account.AuthVersion+1 {
+		t.Fatalf("auth version = %d, want %d", updated.AuthVersion, account.AuthVersion+1)
+	}
+	if _, err := h.service.AuthenticatePassword(ctx, account.Email, testPassword); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("old password error = %v, want ErrInvalidCredentials", err)
+	}
+	if _, err := h.service.AuthenticatePassword(ctx, account.Email, "another-long-password"); err != nil {
+		t.Fatalf("AuthenticatePassword() after reset: %v", err)
+	}
+	if err := h.service.ResetPassword(ctx, message.Token, "another-long-password", "another-long-password"); !errors.Is(err, ErrInvalidOneTimeToken) {
+		t.Fatalf("replay error = %v, want ErrInvalidOneTimeToken", err)
+	}
+	verifyCountBefore := len(h.emails.messages)
+	if err := h.service.RequestEmailVerification(ctx, account.Email); err != nil {
+		t.Fatalf("RequestEmailVerification() after reset: %v", err)
+	}
+	if len(h.emails.messages) != verifyCountBefore {
+		t.Fatal("RequestEmailVerification() sent an email for an account already verified by password reset")
+	}
+}
+
 func TestPasswordResetRequestDoesNotRevealUnknownEmail(t *testing.T) {
 	h := newServiceHarness(t, VerificationDisabled, nil)
 	if err := h.service.RequestPasswordReset(context.Background(), "nobody@example.test"); err != nil {

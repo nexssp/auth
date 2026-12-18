@@ -805,8 +805,122 @@ func TestServiceStorePasswordResetRollsBackTokenOnPasswordUpdateFailure(t *testi
 	if err := service.ResetPassword(ctx, token, "replacement-password", "replacement-password"); err != nil {
 		t.Fatalf("ResetPassword() could not retry the unconsumed token: %v", err)
 	}
+	verified, err := store.FindByID(ctx, account.ID)
+	if err != nil || !verified.EmailVerified {
+		t.Fatalf("successful reset account state = (%#v, %v), want EmailVerified=true", verified, err)
+	}
 	if err := service.ResetPassword(ctx, token, "replacement-password", "replacement-password"); !errors.Is(err, ErrInvalidOneTimeToken) {
 		t.Fatalf("second successful reset error = %v, want ErrInvalidOneTimeToken", err)
+	}
+}
+
+func TestServiceStorePasswordResetVerifiesEmailAndRollsBackOnVerificationFailure(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	config := defaultServiceStoreTestConfig()
+	config.EmailVerificationMode = VerificationRequired
+	config.Now = func() time.Time { return now }
+	db, store := newServiceStoreTest(t, config)
+	migrateServiceStoreTest(t, store)
+	emails := &memoryEmails{}
+	service, err := NewService(ServiceConfig{
+		Accounts: store, Policy: store, BrowserSessions: store,
+		BrowserSessionLifetime: func(context.Context, Account) (time.Duration, error) { return time.Hour, nil },
+		Emails:                 emails,
+		PasswordResetTokens:    store.PasswordResetTokens(),
+		EmailVerifyTokens:      store.EmailVerificationTokens(),
+		Now:                    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService(): %v", err)
+	}
+	account, err := service.RegisterPassword(ctx, RegistrationAttempt{
+		Email: "reset-verify@example.test", Username: "reset.verify", TermsAccepted: true,
+	}, testPassword, testPassword)
+	if err != nil {
+		t.Fatalf("RegisterPassword(): %v", err)
+	}
+	verifyMessage, ok := emails.latest(EmailVerifyAddress)
+	if !ok || verifyMessage.Token == "" {
+		t.Fatal("registration did not issue a verification token")
+	}
+	if _, err := service.AuthenticatePassword(ctx, account.Email, testPassword); !errors.Is(err, ErrEmailNotVerified) {
+		t.Fatalf("AuthenticatePassword() before reset error = %v, want ErrEmailNotVerified", err)
+	}
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://auth.example.test/", http.NoBody)
+	response := httptest.NewRecorder()
+	if err := store.EstablishBrowserSession(WithHTTPExchange(request.Context(), request, response), BrowserSession{
+		Subject: account.ID, AuthVersion: account.AuthVersion, StartedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("EstablishBrowserSession(): %v", err)
+	}
+	sessionCookie := response.Result().Cookies()[0]
+
+	if err := service.RequestPasswordReset(ctx, account.Email); err != nil {
+		t.Fatalf("RequestPasswordReset(): %v", err)
+	}
+	resetMessage, ok := emails.latest(EmailPasswordReset)
+	if !ok || resetMessage.Token == "" {
+		t.Fatal("RequestPasswordReset() did not issue a reset token")
+	}
+
+	if err := db.Exec(`CREATE TRIGGER fail_email_verify_update BEFORE UPDATE OF email_verified ON auth_service_accounts BEGIN SELECT RAISE(ABORT, 'forced email verification failure'); END`).Error; err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+	if err := service.ResetPassword(ctx, resetMessage.Token, "replacement-password", "replacement-password"); err == nil {
+		t.Fatal("ResetPassword() succeeded despite the forced email-verification update failure")
+	}
+	unchanged, err := store.FindByID(ctx, account.ID)
+	if err != nil || unchanged.PasswordHash != account.PasswordHash || unchanged.AuthVersion != account.AuthVersion || unchanged.EmailVerified {
+		t.Fatalf("failed reset altered account state: account=%#v err=%v", unchanged, err)
+	}
+	activeRequest := requestWithCookie(sessionCookie)
+	if _, active, err := store.CurrentBrowserSession(WithHTTPExchange(activeRequest.Context(), activeRequest, httptest.NewRecorder())); err != nil || !active {
+		t.Fatalf("session after rolled-back reset = (active=%t, err=%v), want active", active, err)
+	}
+	for name, token := range map[string]string{"reset": resetMessage.Token, "verification": verifyMessage.Token} {
+		var tokenCount int64
+		if err := db.Model(&serviceStoreOneTimeToken{}).Where("digest = ?", TokenDigest(token)).Count(&tokenCount).Error; err != nil {
+			t.Fatalf("count %s token after rollback: %v", name, err)
+		}
+		if tokenCount != 1 {
+			t.Errorf("%s token rows after rollback = %d, want one", name, tokenCount)
+		}
+	}
+
+	if err := db.Exec("DROP TRIGGER fail_email_verify_update").Error; err != nil {
+		t.Fatalf("drop failure trigger: %v", err)
+	}
+	if err := service.ResetPassword(ctx, resetMessage.Token, "replacement-password", "replacement-password"); err != nil {
+		t.Fatalf("ResetPassword() retry after removing failure: %v", err)
+	}
+	verified, err := store.FindByID(ctx, account.ID)
+	if err != nil || !verified.EmailVerified || verified.AuthVersion != account.AuthVersion+1 {
+		t.Fatalf("account after reset = (%#v, %v), want verified with incremented auth version", verified, err)
+	}
+	if _, active, err := store.CurrentBrowserSession(WithHTTPExchange(activeRequest.Context(), activeRequest, httptest.NewRecorder())); err != nil || active {
+		t.Fatalf("session after successful reset = (active=%t, err=%v), want inactive", active, err)
+	}
+	if err := service.VerifyEmail(ctx, verifyMessage.Token); !errors.Is(err, ErrInvalidOneTimeToken) {
+		t.Fatalf("old verification token after reset error = %v, want ErrInvalidOneTimeToken", err)
+	}
+	if _, err := service.AuthenticatePassword(ctx, account.Email, "replacement-password"); err != nil {
+		t.Fatalf("AuthenticatePassword() after reset: %v", err)
+	}
+
+	if err := service.RequestPasswordReset(ctx, account.Email); err != nil {
+		t.Fatalf("second RequestPasswordReset() for verified account: %v", err)
+	}
+	secondReset, ok := emails.latest(EmailPasswordReset)
+	if !ok || secondReset.Token == "" || secondReset.Token == resetMessage.Token {
+		t.Fatal("second RequestPasswordReset() did not issue a fresh reset token")
+	}
+	if err := service.ResetPassword(ctx, secondReset.Token, "second-replacement-password", "second-replacement-password"); err != nil {
+		t.Fatalf("second ResetPassword() for already-verified account: %v", err)
+	}
+	stillVerified, err := store.FindByID(ctx, account.ID)
+	if err != nil || !stillVerified.EmailVerified || stillVerified.AuthVersion != verified.AuthVersion+1 {
+		t.Fatalf("account after second reset = (%#v, %v)", stillVerified, err)
 	}
 }
 

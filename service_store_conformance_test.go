@@ -213,6 +213,86 @@ func runServiceStoreConformanceSuite(t *testing.T, backend serviceStoreConforman
 			}
 		}
 	})
+
+	t.Run("password reset verifies saved email atomically", func(t *testing.T) {
+		ctx := t.Context()
+		now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+		config := defaultServiceStoreTestConfig()
+		config.EmailVerificationMode = VerificationRequired
+		config.Now = func() time.Time { return now }
+		db, store := backend.openStore(t, config)
+		migrateServiceStoreTest(t, store)
+		emails := &memoryEmails{}
+		service, err := NewService(ServiceConfig{
+			Accounts: store, Policy: store, BrowserSessions: store,
+			BrowserSessionLifetime: func(context.Context, Account) (time.Duration, error) { return time.Hour, nil },
+			Emails:                 emails,
+			PasswordResetTokens:    store.PasswordResetTokens(),
+			EmailVerifyTokens:      store.EmailVerificationTokens(),
+			Now:                    func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService(): %v", err)
+		}
+		account, err := service.RegisterPassword(ctx, RegistrationAttempt{
+			Email: "conformance-reset@example.test", Username: "conformance.reset", TermsAccepted: true,
+		}, testPassword, testPassword)
+		if err != nil {
+			t.Fatalf("RegisterPassword(): %v", err)
+		}
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://auth.example.test/", http.NoBody)
+		response := httptest.NewRecorder()
+		if err := store.EstablishBrowserSession(WithHTTPExchange(request.Context(), request, response), BrowserSession{
+			Subject: account.ID, AuthVersion: account.AuthVersion, StartedAt: now, ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("EstablishBrowserSession(): %v", err)
+		}
+		sessionCookie := response.Result().Cookies()[0]
+		if err := service.RequestPasswordReset(ctx, account.Email); err != nil {
+			t.Fatalf("RequestPasswordReset(): %v", err)
+		}
+		resetMessage, ok := emails.latest(EmailPasswordReset)
+		if !ok || resetMessage.Token == "" {
+			t.Fatal("RequestPasswordReset() did not issue a reset token")
+		}
+		removeFailure := backend.installSessionDeleteFailure(t, db)
+		if err := service.ResetPassword(ctx, resetMessage.Token, "replacement-password", "replacement-password"); err == nil {
+			t.Fatal("ResetPassword() succeeded despite the forced session-revocation failure")
+		}
+		unchanged, err := store.FindByID(ctx, account.ID)
+		if err != nil || unchanged.EmailVerified || unchanged.AuthVersion != account.AuthVersion {
+			t.Fatalf("rolled-back ResetPassword() altered account: account=%#v err=%v", unchanged, err)
+		}
+		removeFailure()
+		if err := service.ResetPassword(ctx, resetMessage.Token, "replacement-password", "replacement-password"); err != nil {
+			t.Fatalf("ResetPassword() retry after removing failure: %v", err)
+		}
+		verified, err := store.FindByID(ctx, account.ID)
+		if err != nil || !verified.EmailVerified || verified.AuthVersion != account.AuthVersion+1 {
+			t.Fatalf("verified account state after reset = (%#v, %v)", verified, err)
+		}
+		activeRequest := requestWithCookie(sessionCookie)
+		if _, active, err := store.CurrentBrowserSession(WithHTTPExchange(activeRequest.Context(), activeRequest, httptest.NewRecorder())); err != nil || active {
+			t.Fatalf("session after reset = (active=%t, err=%v), want inactive", active, err)
+		}
+		if _, err := service.AuthenticatePassword(ctx, account.Email, "replacement-password"); err != nil {
+			t.Fatalf("AuthenticatePassword() after reset: %v", err)
+		}
+		if err := service.RequestPasswordReset(ctx, account.Email); err != nil {
+			t.Fatalf("second RequestPasswordReset() for verified account: %v", err)
+		}
+		secondReset, ok := emails.latest(EmailPasswordReset)
+		if !ok || secondReset.Token == "" || secondReset.Token == resetMessage.Token {
+			t.Fatal("second RequestPasswordReset() did not issue a fresh reset token")
+		}
+		if err := service.ResetPassword(ctx, secondReset.Token, "second-replacement-password", "second-replacement-password"); err != nil {
+			t.Fatalf("second ResetPassword() for already-verified account: %v", err)
+		}
+		stillVerified, err := store.FindByID(ctx, account.ID)
+		if err != nil || !stillVerified.EmailVerified || stillVerified.AuthVersion != verified.AuthVersion+1 {
+			t.Fatalf("verified account state after second reset = (%#v, %v)", stillVerified, err)
+		}
+	})
 }
 
 func installSQLiteSessionDeleteFailure(t *testing.T, db *gorm.DB) func() {
